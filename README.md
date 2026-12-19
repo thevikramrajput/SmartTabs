@@ -5,6 +5,10 @@
 <p align="center"><b>A minimal, developer-focused Chrome new-tab workspace.</b></p>
 
 <p align="center">
+  <a href="https://github.com/thevikramrajput/DevTab/releases/download/v1.0.1-rc1/DevTab-1.0.1-rc1.zip"><img src="https://img.shields.io/badge/Download-DevTab%20ZIP%20(v1.0.1--rc1)-6366f1?style=for-the-badge&logo=googlechrome&logoColor=white" alt="Download DevTab ZIP"></a>
+</p>
+
+<p align="center">
   <img src="assets/icon128.png" width="0" height="0" alt="">
   <img src="https://img.shields.io/badge/Chrome-Manifest%20V3-4285F4?logo=googlechrome&logoColor=white" alt="Chrome Manifest V3">
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-green" alt="MIT license"></a>
@@ -29,9 +33,10 @@ See [`docs/INSTALLATION.md`](docs/INSTALLATION.md), [`docs/PRIVACY.md`](docs/PRI
 
 ## Install in Chrome (Load unpacked)
 
-1. Open `chrome://extensions` and turn on **Developer mode** (top right).
-2. Click **Load unpacked** and select the folder that has **`manifest.json` directly inside it** (next to `assets`, `js`, and `vendor`).
-3. Open a new tab and choose **Keep it** if Chrome asks.
+1. **[Download DevTab ZIP (v1.0.1-rc1)](https://github.com/thevikramrajput/DevTab/releases/download/v1.0.1-rc1/DevTab-1.0.1-rc1.zip)** and extract it to a permanent folder.
+2. Open `chrome://extensions` and turn on **Developer mode** (top right).
+3. Click **Load unpacked** and select the extracted folder that has **`manifest.json` directly inside it** (next to `assets`, `js`, and `vendor`).
+4. Open a new tab and choose **Keep it** if Chrome asks.
 
 There is no build step — edit a file, click **↻ Reload** on the extension card, and open a new tab.
 
