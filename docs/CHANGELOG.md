@@ -25,7 +25,7 @@
 
 ### Compatibility & Security
 - Zero hardcoded API keys, zero new permissions, zero new dependencies, zero `innerHTML` for AI output or prompts.
-- All 15 widget types, `state`, `notes`, `icon:*`, IndexedDB `bettertab` v1, Cache Storage `bettertab-engine-v2`, `LICENSE`, Rahul Codes attribution, and Phases 1–5 features remain intact.
+- All 15 widget types, `state`, `notes`, `icon:*`, IndexedDB `bettertab` v1, Cache Storage `bettertab-engine-v2`, `LICENSE`, and Phases 1–5 features remain intact.
 
 ## Phase 5 — Personalisation & Customisation (2026-12-19)
 
@@ -47,7 +47,7 @@
 - **Widget visibility toggle** surfaced inside `Settings → Widgets` (`Show widgets`).
 
 ### Compatibility Preserved
-- Existing storage keys (`state`, `notes`, `icon:*`), IndexedDB `bettertab` v1, Cache Storage `bettertab-engine-v2`, all 15 widget types, all 15 search engines, Chill/Work modes, 3D Wallpaper Engine, `LICENSE`, Rahul Codes attribution, zero new permissions, and updater isolation remain intact.
+- Existing storage keys (`state`, `notes`, `icon:*`), IndexedDB `bettertab` v1, Cache Storage `bettertab-engine-v2`, all 15 widget types, all 15 search engines, Chill/Work modes, 3D Wallpaper Engine, `LICENSE`, zero new permissions, and updater isolation remain intact.
 - `custom:favicon` is strictly excluded from `exportBackup()`'s allowlist; `faviconMode`, `wallBrightness`, and `lookPresets` round-trip safely inside `state`.
 
 ## Phase 4 — Developer Workspace (2026-12-19)
@@ -66,7 +66,7 @@
 - **Dock multi-mode `swap-mode` bug (`js/app.js`):** Replaced single hardcoded target mode with dynamic target handling across 2–5 modes (in-place submenu when >2 modes, hidden when only 1 mode) using safe `moveDockAppToMode()`.
 
 ### Compatibility Preserved
-- All 14 existing widget types preserved (now **15** with `projects`), `state`, `notes`, `icon:*`, IndexedDB `bettertab`, Cache Storage `bettertab-engine-v2`, `LICENSE`, Rahul Codes attribution, zero new permissions, and updater isolation remain intact.
+- All 14 existing widget types preserved (now **15** with `projects`), `state`, `notes`, `icon:*`, IndexedDB `bettertab`, Cache Storage `bettertab-engine-v2`, `LICENSE`, zero new permissions, and updater isolation remain intact.
 
 ## Phase 3 — Productivity Upgrade (2026-12-19)
 

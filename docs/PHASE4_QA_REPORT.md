@@ -38,7 +38,7 @@
 - All 14 original widget types remain intact alongside the new `projects` widget (`15` total).
 - Storage identifiers unchanged: `state`, `notes`, `icon:*`, IndexedDB `bettertab`, Cache Storage `bettertab-engine-v2`.
 - `manifest.json` unchanged (`DevTab v1.0.1`, MV3, `6` permissions, unchanged CSP).
-- `LICENSE`, Rahul Codes attribution, updater isolation (`UPDATES_CONFIGURED = false`), Phase 2 drag-and-drop & Settings sidebar, and Phase 3 productivity widgets remain intact.
+- `LICENSE`, updater isolation (`UPDATES_CONFIGURED = false`), Phase 2 drag-and-drop & Settings sidebar, and Phase 3 productivity widgets remain intact.
 
 ---
 

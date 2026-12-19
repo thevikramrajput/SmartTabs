@@ -2237,7 +2237,7 @@ const SETTINGS = [
       {
         type: 'custom', when: () => !UPDATES_CONFIGURED,
         render: (el) => {
-          el.innerHTML = '<div class="s-label"><div class="s-title">Updates</div><div class="s-hint">Automatic updates are disabled in this build. Based on open-source BetterTab (MIT License, Rahul Codes).</div></div>';
+          el.innerHTML = '<div class="s-label"><div class="s-title">Updates</div><div class="s-hint">Automatic updates are disabled in this build.</div></div>';
         },
       },
     ],

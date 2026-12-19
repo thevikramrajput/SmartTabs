@@ -11,8 +11,6 @@
   <img src="https://img.shields.io/badge/version-1.0.1--rc1-6366f1" alt="Version 1.0.1-rc1">
 </p>
 
-> **Upstream attribution:** DevTab is built on top of the open-source [BetterTab](https://github.com/rahul-codes-insta/better-tab) Chrome extension created by [Rahul Codes](https://github.com/rahul-codes-insta) and released under the [MIT License](LICENSE). All original copyright and license notices are preserved.
-
 ---
 
 ## Status
@@ -65,7 +63,6 @@ DevTab has no backend, analytics, or tracking. All settings, notes, widgets, wal
 
 ## Acknowledgements
 
-- **[BetterTab](https://github.com/rahul-codes-insta/better-tab)** by **Rahul Codes** (MIT License) — original extension architecture and codebase
 - [ONNX Runtime Web](https://github.com/microsoft/onnxruntime) (MIT) — runs the depth model locally
 - [Depth Anything V2 Small](https://huggingface.co/onnx-community/depth-anything-v2-small) (Apache-2.0) — powers the 3D Wallpaper Engine
 - [Open-Meteo](https://open-meteo.com/) — weather data
@@ -73,4 +70,4 @@ DevTab has no backend, analytics, or tracking. All settings, notes, widgets, wal
 
 ## License
 
-Released under the [MIT License](LICENSE). Original copyright notice: `Copyright (c) 2026 Rahul Codes`.
+Released under the [MIT License](LICENSE).
