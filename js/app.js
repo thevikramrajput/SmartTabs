@@ -31,6 +31,7 @@ import {
   PERSONALISATION_RESET_KEYS, resetSettingsKeys,
   createLookPreset, applyLookPreset,
 } from './personalisation.js';
+import { computeKeepWatchingLayout } from './keep-watching-layout.js';
 
 // Built-in Notes app: a tile like any other, opening the notes overlay (newtab.html#notes).
 const NOTES_URL = new URL('newtab.html#notes', location.href).href;
@@ -3018,23 +3019,42 @@ const continueRow = $('#continueRow');
 
 // Keep watching scrolls sideways when its cards don't fit the bar's width:
 // faded edges and arrows show where more cards are; trackpad swipes (sideways or up/down) scroll it.
+// Adaptive Keep Watching layout: centres cards when they fit, scales card & thumbnail sizes
+// smoothly by item count and viewport width, and switches to horizontal scrolling on overflow.
+function applyKeepWatchingLayout() {
+  const count = continueRow.children.length;
+  const cw = continueEl.clientWidth || continueRow.clientWidth;
+  const lay = computeKeepWatchingLayout(cw, count);
+  continueEl.dataset.kwMode = lay.mode;
+  continueEl.dataset.kwCount = String(lay.count);
+  if (lay.mode === 'empty') return;
+  continueEl.style.setProperty('--kw-card-w', `${lay.cardWidth}px`);
+  continueEl.style.setProperty('--kw-thumb-w', `${lay.thumbWidth}px`);
+  continueEl.style.setProperty('--kw-thumb-h', `${lay.thumbHeight}px`);
+  continueEl.style.setProperty('--kw-gap', `${lay.gap}px`);
+  continueEl.style.setProperty('--kw-pad-x', `${lay.paddingX}px`);
+  continueEl.style.setProperty('--kw-group-w', `${lay.groupWidth}px`);
+}
+
 function updateContinueEdges() {
-  const max = continueRow.scrollWidth - continueRow.clientWidth;
-  continueEl.classList.toggle('overflow-l', continueRow.scrollLeft > 4);
-  continueEl.classList.toggle('overflow-r', continueRow.scrollLeft < max - 4);
+  applyKeepWatchingLayout();
+  const max = Math.max(0, continueRow.scrollWidth - continueRow.clientWidth);
+  const canScroll = max > 4;
+  continueEl.classList.toggle('overflow-l', canScroll && continueRow.scrollLeft > 4);
+  continueEl.classList.toggle('overflow-r', canScroll && continueRow.scrollLeft < max - 4);
   // Fade the cards that cross a scrollable edge (see .watch-card.at-edge in styles.css).
   const row = continueRow.getBoundingClientRect();
-  const fl = continueRow.scrollLeft > 4, fr = continueRow.scrollLeft < max - 4;
+  const fl = canScroll && continueRow.scrollLeft > 4, fr = canScroll && continueRow.scrollLeft < max - 4;
   for (const card of continueRow.children) {
     const r = card.getBoundingClientRect();
     const a = fl ? row.left - r.left : -9999, b = fr ? row.right - r.left : 9999;
-    const edge = a > -72 || b < r.width + 72;
+    const edge = (fl || fr) && (a > -72 || b < r.width + 72);
     card.classList.toggle('at-edge', edge);
     if (edge) { card.style.setProperty('--fa', a + 'px'); card.style.setProperty('--fb', b + 'px'); }
   }
 }
 continueRow.addEventListener('scroll', updateContinueEdges, { passive: true });
-new ResizeObserver(updateContinueEdges).observe(continueRow);
+new ResizeObserver(() => requestAnimationFrame(updateContinueEdges)).observe(continueEl);
 new MutationObserver(() => requestAnimationFrame(updateContinueEdges)).observe(continueRow, { childList: true });
 continueRow.addEventListener('wheel', (e) => {
   if (continueRow.scrollWidth <= continueRow.clientWidth || Math.abs(e.deltaX) >= Math.abs(e.deltaY)) return;
@@ -3096,6 +3116,7 @@ async function renderContinue() {
     },
     { key: (el) => el.dataset.key || el.id || el, enter: !quiet && booted });
   continueRow.scrollLeft = 0;
+  applyKeepWatchingLayout();
   requestAnimationFrame(updateContinueEdges);
   setTimeout(updateContinueEdges, 450); // after the cards' entrance animation
 }

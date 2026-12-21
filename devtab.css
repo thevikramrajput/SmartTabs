@@ -1034,6 +1034,69 @@ dialog.settings .sp-pane .s-group.sp-filtered-out {
 .ev-nolink { cursor: default; }
 .ev-err-acts { display: flex; gap: 6px; justify-content: center; flex-wrap: wrap; }
 
+/* ---------- DevTab 2.0 Phase 1: Adaptive Keep Watching Layout ---------- */
+.continue {
+  width: 100%;
+  max-width: 100%;
+  box-sizing: border-box;
+}
+.continue .continue-label {
+  width: var(--kw-group-w, 100%);
+  max-width: 100%;
+  margin: 0 auto 8px;
+  padding-inline: 2px;
+  box-sizing: border-box;
+  transition: width 0.22s var(--ease), opacity 0.3s var(--ease), color 0.5s ease;
+}
+.continue-scroll {
+  width: 100%;
+  max-width: 100%;
+}
+.continue-row {
+  display: flex;
+  align-items: stretch;
+  gap: var(--kw-gap, 12px);
+  width: 100%;
+  box-sizing: border-box;
+  justify-content: flex-start;
+}
+.continue[data-kw-mode="single"] .continue-row,
+.continue[data-kw-mode="fit"] .continue-row {
+  justify-content: center;
+  overflow-x: visible;
+}
+.continue[data-kw-mode="scroll"] .continue-row {
+  justify-content: flex-start;
+  overflow-x: auto;
+}
+.continue-row > .watch-card {
+  width: var(--kw-card-w, 330px);
+  min-width: 0;
+  max-width: 100%;
+  flex: 0 0 var(--kw-card-w, 330px);
+  padding: 11px var(--kw-pad-x, 12px);
+  box-sizing: border-box;
+  transition: width 0.22s var(--ease), flex-basis 0.22s var(--ease), transform 0.25s var(--ease), background 0.2s, opacity 0.3s var(--ease);
+}
+.continue-row > .watch-card .wc-thumb {
+  width: var(--kw-thumb-w, 120px);
+  height: var(--kw-thumb-h, 75px);
+  transition: width 0.22s var(--ease), height 0.22s var(--ease);
+}
+@media (max-width: 480px) {
+  .continue .continue-label { font-size: 12.5px; }
+  .continue-row > .watch-card { gap: 10px; border-radius: 15px; }
+  .continue-row > .watch-card .wc-title { font-size: 14px; }
+  .continue-row > .watch-card .wc-ep { font-size: 11px; }
+}
+@media (prefers-reduced-motion: reduce) {
+  .continue .continue-label,
+  .continue-row > .watch-card,
+  .continue-row > .watch-card .wc-thumb {
+    transition-duration: 0.01ms !important;
+  }
+}
+
 /* ---------- Phase 6: AI Assistant Drawer & Settings ---------- */
 .ai-launch-btn { color: var(--accent); }
 .ai-drawer {
