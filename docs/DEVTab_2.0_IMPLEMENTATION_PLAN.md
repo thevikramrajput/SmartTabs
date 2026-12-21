@@ -9,25 +9,25 @@
 
 Each phase is independently testable and stops for approval before the next begins.
 
-### Phase 1 — Adaptive Keep Watching Layout *(No new permissions)*
+### Phase 1 — Adaptive Keep Watching Layout *(No new permissions)* — **COMPLETED (`cbc28bb`)**
 - **Dependencies:** None.
-- **Affected files:** `styles.css` / `devtab.css`, `js/app.js` (`renderContinue`, `updateContinueEdges`, `roomForWatch`, `dockTopWithoutWatch`), `tests/`.
+- **Affected files:** `js/keep-watching-layout.js`, `devtab.css`, `js/app.js`, `docs/PHASE1_IMPLEMENTATION_REPORT.md`, `docs/PHASE1_QA_REPORT.md`.
 - **Changes:**
   - Center cards dynamically when they fit; enable smooth overflow scrolling with edge-fade masks when wider than viewport.
-  - Dynamic card width/height calculation (`clamp(...)` + `ResizeObserver` on `.continue-scroll`) handling 1, 2, 3, and 4+ cards without CLS or overlap.
+  - Dynamic card width/height calculation (`computeKeepWatchingLayout` + `ResizeObserver` on `#continue`) handling 1, 2, 3, and 4+ cards without CLS or overlap.
   - Preserve Netflix, Prime Video, and JioHotstar cards, dismissal, Night mode dim, and widget bounds calculation.
 - **Risks:** Widget-area bottom boundary (`getBounds()`) could shift slightly on resize → guard with `ResizeObserver` & regression checks.
-- **Acceptance criteria:** 1/2/3/4+ items center cleanly from `320px` to `1920px`, zero clipping/overlap, zero layout jump.
+- **Acceptance criteria:** Automated checks green (`9/9`); manual Chrome verification documented in `docs/PHASE1_QA_REPORT.md`.
 
-### Phase 2 — Resizable Widgets *(No new permissions)*
+### Phase 2 — Resizable Widgets & Advanced Layout Management *(No new permissions)* — **COMPLETED**
 - **Dependencies:** None (reuses `js/widget-layout.js`).
-- **Affected files:** `js/widget-layout.js`, `js/widgets.js`, `devtab.css`.
+- **Affected files:** `js/widget-layout.js`, `js/widgets.js`, `devtab.css`, `docs/PHASE2_IMPLEMENTATION_REPORT.md`, `docs/PHASE2_QA_REPORT.md`.
 - **Changes:**
-  - Add optional `cw`/`rh` cell span properties (backward-compatible with `w.size`).
-  - Add distinct bottom-right `.w-resize-handle` (separate from `.w-drag-handle`), live grid-snap preview, min (`2x2`) / max (`6x4`) clamping, viewport/grid collision checks, persistence per mode (`Chill` / `Work`), and Arrow-key resize when focused.
-  - Keep existing hold-and-drag, context menu **Size**, and internal widget controls working.
-- **Risks:** Widget internals (e.g., Pomodoro ring, Calendar month header, Notes trim) must reflow smoothly → verify `ResizeObserver` hooks already in place.
-- **Acceptance criteria:** Drag & resize coexist cleanly; dimensions persist across reload/restart and stay independent across modes; backups round-trip `cw`/`rh`.
+  - Added optional `cw`/`rh` cell span properties (backward-compatible with `w.size`, sanitized on read) and per-widget-type `WIDGET_RESIZE_CONSTRAINTS` across all 15 widget types.
+  - Added distinct bottom-right `.w-resize-handle` (separate from `.w-drag-handle`), live rAF grid-snap preview, blocked-collision feedback, non-destructive `effectiveCells()` viewport clamping, persistence per mode (`Chill` / `Work`), keyboard Arrow/`Shift+Arrow`/`Escape` resize, and **Appearance → Custom size / Reset size**.
+  - Kept existing hold-and-drag, context menu **Size** presets, compact App Folder lock, folder app-count guard, and internal widget controls working.
+- **Risks:** Widget internals (e.g., Pomodoro ring, Calendar month header, Notes trim) at unusual odd spans → manual Chrome inspection checklist in `docs/PHASE2_QA_REPORT.md`.
+- **Acceptance criteria:** Automated checks green (`38/38` JS syntax, `3/3` CSS, `10/10` unit/guard tests, `9/9` sequence/corruption assertions, `9/9` regressions); manual Chrome verification pending.
 
 ### Phase 3 — YouTube Keep Watching *(No new permissions — uses existing `<all_urls>`? No, needs `content_scripts` match `*://www.youtube.com/*` in `manifest.json`)*
 - **Dependencies:** Phase 1 (adaptive card layout supports multi-item YouTube list cleanly).

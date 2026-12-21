@@ -1,4 +1,4 @@
-// Pure grid math & non-destructive widget rearrangement planner for DevTab.
+// Pure grid math & non-destructive widget rearrangement / resize planner for DevTab.
 // Used by js/widgets.js and directly unit-testable in Node without DOM globals.
 
 export const CELLS = {
@@ -9,7 +9,164 @@ export const CELLS = {
   '6x4': [6, 4],
 }; // [across, down]
 
-export const cellsOf = (w, size = w?.size) => CELLS[size] || CELLS['4x2'];
+/** Per-widget-type resize constraints in grid cells: { minW, minH, maxW, maxH }. */
+export const WIDGET_RESIZE_CONSTRAINTS = {
+  todo:       { minW: 2, minH: 2, maxW: 6, maxH: 6 },
+  worldclock: { minW: 2, minH: 2, maxW: 6, maxH: 4 },
+  folder:     { minW: 2, minH: 2, maxW: 6, maxH: 4 },
+  pinterest:  { minW: 2, minH: 2, maxW: 8, maxH: 6 },
+  pomodoro:   { minW: 2, minH: 2, maxW: 4, maxH: 4 },
+  notes:      { minW: 2, minH: 2, maxW: 6, maxH: 6 },
+  capture:    { minW: 2, minH: 2, maxW: 6, maxH: 6 },
+  calendar:   { minW: 2, minH: 2, maxW: 6, maxH: 6 },
+  agenda:     { minW: 2, minH: 2, maxW: 6, maxH: 6 },
+  github:     { minW: 3, minH: 2, maxW: 8, maxH: 6 },
+  forecast:   { minW: 2, minH: 2, maxW: 6, maxH: 4 },
+  gitlab:     { minW: 3, minH: 2, maxW: 6, maxH: 6 },
+  jira:       { minW: 3, minH: 2, maxW: 6, maxH: 6 },
+  gaccounts:  { minW: 2, minH: 2, maxW: 4, maxH: 4 },
+  projects:   { minW: 3, minH: 2, maxW: 8, maxH: 6 },
+};
+
+const DEFAULT_CONSTRAINTS = { minW: 2, minH: 2, maxW: 6, maxH: 6 };
+
+/**
+ * Returns resize constraints & resizability for a widget type / instance.
+ * Compact App Folders are intentionally locked to 2×2.
+ */
+export function getResizeConstraints(type, widget = null) {
+  const base = WIDGET_RESIZE_CONSTRAINTS[type] || DEFAULT_CONSTRAINTS;
+  if (type === 'folder' && widget?.data?.compact) {
+    return { minW: 2, minH: 2, maxW: 2, maxH: 2, resizable: false, reason: 'Compact folders stay 2×2' };
+  }
+  return { ...base, resizable: true };
+}
+
+/** Validates a stored grid-cell span value (finite positive integer clamped to [min, max]). */
+export function sanitizeDim(value, min, max) {
+  const n = typeof value === 'number' ? value : Number.NaN;
+  if (!Number.isFinite(n) || n <= 0) return null;
+  const rounded = Math.round(n);
+  return Math.max(min, Math.min(max, rounded));
+}
+
+export const hasCustomSize = (w) => {
+  if (!w || (w.cw == null && w.rh == null)) return false;
+  const c = getResizeConstraints(w.type, w);
+  const cw = sanitizeDim(w.cw, c.minW, c.maxW);
+  const rh = sanitizeDim(w.rh, c.minH, c.maxH);
+  return cw != null || rh != null;
+};
+
+/**
+ * Backward-compatible cell span resolver.
+ * Uses validated custom w.cw / w.rh when present, otherwise falls back to CELLS[size].
+ */
+export const cellsOf = (w, size = w?.size) => {
+  const fallback = CELLS[size] || CELLS['4x2'];
+  if (!w || size !== w.size) return fallback;
+  const c = getResizeConstraints(w.type, w);
+  if (!c.resizable) return [2, 2];
+  const cw = sanitizeDim(w.cw, c.minW, c.maxW);
+  const rh = sanitizeDim(w.rh, c.minH, c.maxH);
+  if (cw == null && rh == null) return fallback;
+  return [
+    cw ?? Math.max(c.minW, Math.min(c.maxW, fallback[0])),
+    rh ?? Math.max(c.minH, Math.min(c.maxH, fallback[1])),
+  ];
+};
+
+/**
+ * Non-destructive responsive span: clamps displayed dimensions to the current grid
+ * without mutating the user's saved desktop w.cw / w.rh preferences.
+ */
+export function effectiveCells(w, g) {
+  const [cw, ch] = cellsOf(w);
+  if (!g) return [cw, ch];
+  const c = getResizeConstraints(w?.type, w);
+  const maxW = Math.max(1, g.across || cw);
+  const maxH = Math.max(1, g.down || ch);
+  return [
+    Math.min(cw, maxW, Math.max(c.minW, Math.min(c.maxW, maxW))),
+    Math.min(ch, maxH, Math.max(c.minH, Math.min(c.maxH, maxH))),
+  ];
+}
+
+/**
+ * Maps custom (cw, rh) to the nearest legacy CSS size preset class
+ * so existing widget internal styles continue to adapt naturally.
+ */
+export function nearestPreset(cw, ch, allowedSizes = ['2x2', '2x4', '4x2', '4x4']) {
+  const list = Array.isArray(allowedSizes) && allowedSizes.length ? allowedSizes : ['2x2', '2x4', '4x2', '4x4'];
+  let best = list[0];
+  let bestScore = Infinity;
+  for (const id of list) {
+    const [pw, ph] = CELLS[id] || CELLS['4x2'];
+    // Weight aspect match gently alongside area distance
+    const dist = Math.abs(cw - pw) * 1.15 + Math.abs(ch - ph) * 1.15;
+    if (dist < bestScore) {
+      bestScore = dist;
+      best = id;
+    }
+  }
+  return best;
+}
+
+/**
+ * Converts a dragged pixel width/height into snapped integer grid cells
+ * using the active grid pitch/gap metrics and per-widget + viewport bounds.
+ */
+export function snapResizeDims(rawPxW, rawPxH, g, limits) {
+  if (!g || !limits) return null;
+  const pitch = g.pitch || 1;
+  const pitchY = g.pitchY || pitch;
+  const gap = g.gap || 0;
+  const gapY = g.gapY || 0;
+  const safeW = Number.isFinite(rawPxW) ? rawPxW : 0;
+  const safeH = Number.isFinite(rawPxH) ? rawPxH : 0;
+  const maxW = Math.max(limits.minW, limits.maxW);
+  const maxH = Math.max(limits.minH, limits.maxH);
+  const cw = Math.max(limits.minW, Math.min(maxW, Math.round((safeW + gap) / pitch)));
+  const rh = Math.max(limits.minH, Math.min(maxH, Math.round((safeH + gapY) / pitchY)));
+  return { cw, rh };
+}
+
+/**
+ * Pure, non-mutating resize planner.
+ * Validates constraints, grid boundaries, and collision against all other widgets.
+ * Returns { cw, rh, size, gx, gy } or null when blocked.
+ */
+export function planResize(g, list, widget, targetW, targetH, { allowedSizes } = {}) {
+  if (!g || !widget) return null;
+  const c = getResizeConstraints(widget.type, widget);
+  if (!c.resizable) return null;
+  const cw = sanitizeDim(targetW, c.minW, c.maxW);
+  const rh = sanitizeDim(targetH, c.minH, c.maxH);
+  if (cw == null || rh == null) return null;
+  if (cw > g.across || rh > g.down) return null;
+
+  const gx = widget.gx ?? 0;
+  const gy = widget.gy ?? 0;
+  if (gx < 0 || gy < 0 || gx + cw > g.across || gy + rh > g.down) return null;
+
+  const taken = takenBy(list, widget);
+  if (!fitsAt(g, taken, gx, gy, cw, rh)) return null;
+
+  return { cw, rh, gx, gy, size: nearestPreset(cw, rh, allowedSizes) };
+}
+
+/**
+ * Keyboard resize helper: steps dimensions by (dw, dh) cells while validating bounds & collisions.
+ */
+export function stepResize(g, list, widget, dw, dh, opts = {}) {
+  if (!g || !widget) return null;
+  const [curW, curH] = cellsOf(widget);
+  const nextW = curW + dw;
+  const nextH = curH + dh;
+  const plan = planResize(g, list, widget, nextW, nextH, opts);
+  if (!plan || (plan.cw === curW && plan.rh === curH)) return null;
+  return plan;
+}
 
 export function rectsOverlap(ax, ay, aw, ah, bx, by, bw, bh) {
   return ax < bx + bw && ax + aw > bx && ay < by + bh && ay + ah > by;
@@ -18,7 +175,7 @@ export function rectsOverlap(ax, ay, aw, ah, bx, by, bw, bh) {
 export function takenBy(list, except = null) {
   const set = new Set();
   for (const x of list) {
-    if (!x || x === except || x.gx == null || x.gy == null) continue;
+    if (!x || x === except || (except && x.id != null && x.id === except.id) || x.gx == null || x.gy == null) continue;
     const [cw, ch] = cellsOf(x);
     for (let i = 0; i < cw; i++) {
       for (let j = 0; j < ch; j++) set.add(`${x.gx + i},${x.gy + j}`);

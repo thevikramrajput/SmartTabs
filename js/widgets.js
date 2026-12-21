@@ -24,7 +24,11 @@ import { projectWidgets } from './projects-widget.js';
 import { reorderFolderIds } from './dev-helpers.js';
 import { fmtTime, use24 } from './timefmt.js';
 import { tidyHints } from './settings-ui.js';
-import { CELLS, cellsOf, takenBy, fitsAt, nearestSpot, planMove, stepMove } from './widget-layout.js';
+import {
+  CELLS, cellsOf, effectiveCells, getResizeConstraints, hasCustomSize,
+  takenBy, fitsAt, nearestSpot, planMove, stepMove,
+  snapResizeDims, planResize, stepResize, nearestPreset,
+} from './widget-layout.js';
 import {
   localDayKey, PRIORITY_ORDER, PRIORITY_LABEL, normalizeTodoItem,
   dueStatus, formatDue, reorderArray, filterTodoItems, safeHttpUrl,
@@ -47,7 +51,7 @@ const LAPTOP_COLS = 14;
 // off (see capacity()). Keep watching never counts against it: when it's on, it only takes rows
 // from the bottom, and it can't be turned on while widgets fill those rows.
 const FULL_TEXT = 'Widget space is full. Remove a widget to add another';
-const cellCount = (w) => { const [a, d] = CELLS[w.size] || CELLS['4x2']; return a * d; };
+const cellCount = (w) => { const [a, d] = cellsOf(w); return a * d; };
 const usedCells = (list, except) => list.reduce((n, x) => n + (x === except ? 0 : cellCount(x)), 0);
 // The sizes a widget type offers (optional `sizes` on its entry), in WIDGET_SIZES order.
 const sizesOf = (type) => WIDGET_SIZES.filter(([id]) => (WIDGET_TYPES[type]?.sizes ? WIDGET_TYPES[type].sizes.includes(id) : id !== '2x4'));
@@ -86,6 +90,7 @@ const ICONS = {
   up: '<svg viewBox="0 0 24 24" width="12" height="12" aria-hidden="true"><path fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round" d="M6 15l6-6 6 6"/></svg>',
   x: '<svg viewBox="0 0 24 24" width="12" height="12" aria-hidden="true"><path fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" d="M6 6l12 12M18 6L6 18"/></svg>',
   grip: '<svg viewBox="0 0 24 24" width="15" height="15" aria-hidden="true"><g fill="currentColor"><circle cx="9" cy="6" r="1.4"/><circle cx="15" cy="6" r="1.4"/><circle cx="9" cy="12" r="1.4"/><circle cx="15" cy="12" r="1.4"/><circle cx="9" cy="18" r="1.4"/><circle cx="15" cy="18" r="1.4"/></g></svg>',
+  resize: '<svg viewBox="0 0 16 16" width="12" height="12" aria-hidden="true"><path fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" d="M13.5 6.5l-7 7M13.5 10.8l-2.7 2.7"/></svg>',
 };
 
 /* ---------------- widget types ---------------- */
@@ -726,9 +731,9 @@ export const WIDGET_TYPES = {
         } else {
           for (const id of ids) grid.append(tile(id));
           // + while there's a free slot. When full, Add app is on right-click.
-          if (n < (api.folderCap?.(w.size) ?? 4)) grid.append(addTile(() => api.openPicker?.()));
-          grid.style.setProperty('--cols', String(api.folderCols?.(w.size) ?? 2));
-          grid.style.setProperty('--rows', String(api.folderRows?.(w.size) ?? 2));
+          if (n < (api.folderCap?.(w) ?? 4)) grid.append(addTile(() => api.openPicker?.()));
+          grid.style.setProperty('--cols', String(api.folderCols?.(w) ?? 2));
+          grid.style.setProperty('--rows', String(api.folderRows?.(w) ?? 2));
         }
         api.setCount(n ? `${n} app${n === 1 ? '' : 's'}` : '');
       }
@@ -1312,7 +1317,7 @@ export function createWidgetLayer({ layer, getList, save, getBounds, getSettings
       const taken = takenBy(placed);
       const p = fitsAt(g, taken, w.gx, w.gy, cw, ch) ? { x: w.gx, y: w.gy } : nearestSpot(g, taken, w.gx, w.gy, cw, ch);
       if (!p) return false;
-      placed.push({ gx: p.x, gy: p.y, size: w.size });
+      placed.push({ gx: p.x, gy: p.y, size: w.size, cw: w.cw, rh: w.rh, type: w.type });
     }
     return true;
   }
@@ -1468,12 +1473,21 @@ export function createWidgetLayer({ layer, getList, save, getBounds, getSettings
   const cellPx = (g, p) => ({ x: g.left + p.x * g.pitch, y: g.top + p.y * g.pitchY });
   // App folder: how many apps fit, and the next size up when it's full.
   const FOLDER_SIZES = ['2x2', '4x2', '4x4'];
-  const folderCols = (size) => (size === '6x4' ? 6 : size === '2x2' || size === '2x4' ? 2 : 4);
-  const folderRows = (size) => (size === '2x2' || size === '4x2' ? 2 : 4);
-  const folderCap = (size) => folderCols(size) * folderRows(size);
+  const folderCols = (arg) => {
+    if (arg && typeof arg === 'object') return cellsOf(arg)[0];
+    return arg === '6x4' ? 6 : arg === '2x2' || arg === '2x4' ? 2 : 4;
+  };
+  const folderRows = (arg) => {
+    if (arg && typeof arg === 'object') return cellsOf(arg)[1];
+    return arg === '2x2' || arg === '4x2' ? 2 : 4;
+  };
+  const folderCap = (arg, rh) => {
+    if (typeof arg === 'number' && typeof rh === 'number') return arg * rh;
+    return folderCols(arg) * folderRows(arg);
+  };
   // Grow the folder until it can hold n apps. False when the page has no room.
   function fitFolder(w, n) {
-    while (folderCap(w.size) < n) {
+    while (folderCap(w) < n) {
       const i = FOLDER_SIZES.indexOf(w.size === '2x4' ? '4x2' : w.size); // tall grows to 4x4 next
       if (i < 0 || i >= FOLDER_SIZES.length - 1) { showNoRoom(); return false; }
       if (!resizeTo(w, FOLDER_SIZES[i + 1])) return false;
@@ -1481,15 +1495,67 @@ export function createWidgetLayer({ layer, getList, save, getBounds, getSettings
     return true;
   }
 
-  // Size changes from the gear menu. False when the bigger size has no room.
+  // Size preset changes from the Appearance menu. Clears custom cw/rh so presets stay exact.
   function resizeTo(w, size) {
-    if (usedCells(getList(), w) + cellCount({ size }) > Math.max(capacity(), usedCells(getList()))) { showNoRoom(FULL_TEXT); return false; }
-    if (!gridOn()) { w.size = size; return true; }
+    const next = { ...w, size };
+    delete next.cw;
+    delete next.rh;
+    if (usedCells(getList(), w) + cellCount(next) > Math.max(capacity(), usedCells(getList()))) { showNoRoom(FULL_TEXT); return false; }
+    if (!gridOn()) { w.size = size; delete w.cw; delete w.rh; return true; }
     const g = grid();
-    const p = spotFor(g, w, size);
+    const p = spotFor(g, next, size);
     if (!p) { showNoRoom(); return false; }
-    w.size = size; w.gx = p.x; w.gy = p.y;
+    w.size = size; delete w.cw; delete w.rh; w.gx = p.x; w.gy = p.y;
     return true;
+  }
+
+  // Restores a widget's default discrete preset and clears custom cw/rh dimensions.
+  function resetWidgetSize(w) {
+    const spec = WIDGET_TYPES[w.type];
+    const targetSize = spec?.size || sizesOf(w.type)[0]?.[0] || '2x2';
+    const n = w.type === 'folder' ? (w.data.ids || []).length : 0;
+    if (w.type === 'folder' && !w.data.compact && folderCap(targetSize) < n) {
+      showNoRoom(`Can’t reset: folder holds ${n} apps`);
+      return false;
+    }
+    const ok = resizeTo(w, targetSize);
+    if (ok) { save(); refresh(w); announce(`Reset ${w.data.title || spec?.name || 'widget'} to default size`); }
+    return ok;
+  }
+
+  // Applies custom or preset span attributes/variables non-destructively (never mutates w.cw/w.rh).
+  function applyWidgetSpan(el, w, g = null) {
+    const custom = hasCustomSize(w);
+    const [rawW, rawH] = cellsOf(w);
+    const [dispW, dispH] = g ? effectiveCells(w, g) : [rawW, rawH];
+    const constraints = getResizeConstraints(w.type, w);
+    const allowed = sizesOf(w.type).map(([id]) => id);
+    const presetClass = custom ? nearestPreset(dispW, dispH, allowed) : w.size;
+    for (const s of ['2x2', '2x4', '4x2', '4x4', '6x4']) el.classList.toggle(`size-${s}`, s === presetClass);
+    if (custom) {
+      el.dataset.customSize = 'true';
+      el.dataset.cw = String(dispW);
+      el.dataset.rh = String(dispH);
+      el.style.setProperty('--w-cw', String(dispW));
+      el.style.setProperty('--w-rh', String(dispH));
+    } else {
+      delete el.dataset.customSize;
+      delete el.dataset.cw;
+      delete el.dataset.rh;
+      el.style.removeProperty('--w-cw');
+      el.style.removeProperty('--w-rh');
+    }
+    const tier = dispW >= 4 && dispH >= 4 ? 'large' : dispW >= 4 ? 'wide' : dispH >= 4 ? 'tall' : 'compact';
+    el.dataset.sizeTier = tier;
+    el.dataset.resizable = constraints.resizable ? 'true' : 'false';
+    const handle = el.querySelector('.w-resize-handle');
+    if (handle) {
+      const label = w.data.title || WIDGET_TYPES[w.type]?.name || 'widget';
+      handle.hidden = !constraints.resizable;
+      handle.setAttribute('aria-label', constraints.resizable
+        ? `Resize ${label} (${dispW} by ${dispH} cells)`
+        : `${label} has a fixed size`);
+    }
   }
 
   function build(w) {
@@ -1507,6 +1573,19 @@ export function createWidgetLayer({ layer, getList, save, getBounds, getSettings
     el.innerHTML = `<header class="w-head" title="Hold or drag to move · Right-click for settings"><span class="w-icon">${type.icon}</span><span class="w-name"></span><span class="w-count"></span><button type="button" class="w-drag-handle" aria-label="" title="Hold or drag to move · Arrow keys to reposition">${ICONS.grip}</button></header><div class="w-body"></div>`;
     el.querySelector('.w-name').textContent = label;
     el.querySelector('.w-drag-handle').setAttribute('aria-label', `Move ${label}`);
+    // Distinct corner resize handle (separate from drag handle) for supported widgets.
+    const constraints = getResizeConstraints(w.type, w);
+    const resizeBtn = document.createElement('button');
+    resizeBtn.type = 'button';
+    resizeBtn.className = 'w-resize-handle';
+    resizeBtn.innerHTML = ICONS.resize;
+    resizeBtn.setAttribute('aria-label', `Resize ${label}`);
+    resizeBtn.title = constraints.resizable
+      ? 'Drag corner to resize · Arrow keys to adjust (Shift for 2 cells)'
+      : (constraints.reason || 'Fixed size');
+    resizeBtn.hidden = !constraints.resizable;
+    el.append(resizeBtn);
+    applyWidgetSpan(el, w);
     const count = el.querySelector('.w-count');
     type.mount(el.querySelector('.w-body'), w, {
       save, settings: getSettings, apps,
@@ -1532,6 +1611,7 @@ export function createWidgetLayer({ layer, getList, save, getBounds, getSettings
       // 'Settings' from inside a widget (e.g. an empty world clock's 'Choose cities')
     });
     enableDrag(el, w);
+    enableResize(el, w);
     return el;
   }
 
@@ -1651,16 +1731,24 @@ export function createWidgetLayer({ layer, getList, save, getBounds, getSettings
     const sizes = type.dynamicSize && w.data.compact ? [] : sizesOf(w.type); // a compact folder is always 2×2
     if (menuMode === 'edit') return drawEdit(w, type, own);
     menu.setAttribute('aria-label', 'Appearance');
+    const custom = hasCustomSize(w);
+    const [curW, curH] = cellsOf(w);
     const rows = [
       ...(sizes.length > 1 ? [{
-        label: 'Size', choice: sizes, redraw: true, get: () => w.size,
-        ...(type.dynamicSize ? { hint: 'Grows by itself when it fills up' } : {}),
+        label: 'Size', choice: sizes, redraw: true, get: () => (custom ? '' : w.size),
+        ...(custom ? { hint: `Custom: ${curW}×${curH} cells (drag corner or pick a preset)` }
+          : type.dynamicSize ? { hint: 'Grows by itself when it fills up' } : {}),
         set: (v) => {
           // A folder can't shrink below the apps in it.
           const n = (w.data.ids || []).length;
           if (type.dynamicSize && folderCap(v) < n) { showNoRoom(`That size holds ${folderCap(v)} apps. Take some out first.`); return; }
           resizeTo(w, v);
         },
+      }] : []),
+      ...(custom ? [{
+        label: 'Custom size',
+        hint: `${curW} columns × ${curH} rows`,
+        actions: [{ label: 'Reset size', run: () => resetWidgetSize(w), keepClosed: false }],
       }] : []),
       { label: 'Theme', choice: themesOf(type), get: () => lookOf(w), set: (v) => { w.bg = v; } },
     ];
@@ -1949,6 +2037,7 @@ export function createWidgetLayer({ layer, getList, save, getBounds, getSettings
       const el = mounted.get(w.id) || build(w);
       if (!el) continue;
       mounted.set(w.id, el);
+      applyWidgetSpan(el, w);
       el.classList.add('free');
       free.append(el);
       place(el, w);
@@ -1965,15 +2054,16 @@ export function createWidgetLayer({ layer, getList, save, getBounds, getSettings
       const el = mounted.get(w.id) || build(w);
       if (!el) continue;
       mounted.set(w.id, el);
-      const [cw, ch] = cellsOf(w);
+      const [cw, ch] = effectiveCells(w, g);
       const taken = takenBy(placed);
       const want = wantOf(g, w, cw);
       let p = fitsAt(g, taken, want.x, want.y, cw, ch) ? want : nearestSpot(g, taken, want.x, want.y, cw, ch);
       if (p && (w.gx !== p.x || w.gy !== p.y)) { w.gx = p.x; w.gy = p.y; changed = true; }
       // No room on this window size: keep it on screen rather than hide it.
       if (!p) p = { x: Math.max(0, Math.min(want.x, g.across - cw)), y: Math.max(0, Math.min(want.y, g.down - ch)) };
-      placed.push({ gx: p.x, gy: p.y, size: w.size });
+      placed.push({ gx: p.x, gy: p.y, size: w.size, cw, rh: ch, type: w.type });
       el.classList.add('free');
+      if (!el.classList.contains('resizing')) applyWidgetSpan(el, w, g);
       free.append(el);
       const px = cellPx(g, p);
       el.style.left = px.x + 'px';
@@ -1996,7 +2086,9 @@ export function createWidgetLayer({ layer, getList, save, getBounds, getSettings
     getList().filter((w) => w.dock === 'free').forEach((w) => mounted.has(w.id) && place(mounted.get(w.id), w));
   });
 
-  /* ---------- moving ---------- */
+  /* ---------- moving & resizing ---------- */
+  // Shared guard so dragging and resizing can never run concurrently.
+  let activeInteraction = null; // null | 'drag' | 'resize'
   // The top of the widget is the handle. Buttons, fields, and the title stay clickable.
   const toast = document.createElement('div');
   toast.className = 'w-toast';
@@ -2069,7 +2161,8 @@ export function createWidgetLayer({ layer, getList, save, getBounds, getSettings
     });
 
     el.addEventListener('pointerdown', (e) => {
-      if (e.button !== 0) return;
+      if (e.button !== 0 || activeInteraction) return;
+      if (e.target.closest('.w-resize-handle')) return; // corner handle exclusively resizes
       const onHandle = !!e.target.closest('.w-drag-handle');
       if (!onHandle && e.target.closest('button, a, input, textarea, select, label, [contenteditable="true"]')) return;
       const r = el.getBoundingClientRect();
@@ -2164,6 +2257,8 @@ export function createWidgetLayer({ layer, getList, save, getBounds, getSettings
   }
 
   function startMove(el, w, e, { picked = false, onCancel = null } = {}) {
+    if (activeInteraction) return;
+    activeInteraction = 'drag';
     const r = el.getBoundingClientRect();
     const dx = e.clientX - r.left;
     const dy = e.clientY - r.top;
@@ -2276,6 +2371,7 @@ export function createWidgetLayer({ layer, getList, save, getBounds, getSettings
 
     const cleanup = () => {
       ended = true;
+      if (activeInteraction === 'drag') activeInteraction = null;
       stopAutoScroll();
       removeEventListener('pointermove', move);
       removeEventListener('pointerup', up);
@@ -2350,6 +2446,257 @@ export function createWidgetLayer({ layer, getList, save, getBounds, getSettings
     updateTarget();
   }
 
+  /* ---------- resizing (bottom-right corner handle + keyboard) ---------- */
+  function commitResize(w, plan, label) {
+    if (!plan) return false;
+    w.cw = plan.cw;
+    w.rh = plan.rh;
+    w.size = plan.size;
+    save();
+    if (w.type === 'folder') refresh(w);
+    else render();
+    const el = mounted.get(w.id);
+    if (el) {
+      el.classList.add('w-just-resized');
+      setTimeout(() => el.classList.remove('w-just-resized'), 260);
+    }
+    if (label) announce(`Resized ${label} to ${plan.cw} columns by ${plan.rh} rows`);
+    return true;
+  }
+
+  function folderAllowsSize(w, cw, rh) {
+    if (w.type !== 'folder' || w.data?.compact) return true;
+    const count = (w.data?.ids || []).length;
+    return folderCap(cw, rh) >= count;
+  }
+
+  function resizeByStep(w, dw, dh) {
+    const c = getResizeConstraints(w.type, w);
+    if (!c.resizable) return { ok: false, reason: c.reason || 'Fixed size' };
+    const g = grid();
+    const list = getList();
+    const allowed = sizesOf(w.type).map(([id]) => id);
+    const plan = stepResize(g, list, w, dw, dh, { allowedSizes: allowed });
+    if (!plan) return { ok: false, reason: 'Can’t resize further in that direction' };
+    if (!folderAllowsSize(w, plan.cw, plan.rh)) {
+      return { ok: false, reason: `Folder holds ${(w.data.ids || []).length} apps` };
+    }
+    const label = w.data.title || WIDGET_TYPES[w.type]?.name || 'widget';
+    return { ok: commitResize(w, plan, label), plan };
+  }
+
+  function enableResize(el, w) {
+    const handle = el.querySelector('.w-resize-handle');
+    if (!handle) return;
+
+    // Keyboard resize snapshot so Escape reverts the active keyboard session cleanly.
+    let kbSnapshot = null;
+    handle.addEventListener('blur', () => { kbSnapshot = null; });
+    handle.addEventListener('keydown', (e) => {
+      const c = getResizeConstraints(w.type, w);
+      if (!c.resizable) return;
+      if (e.key === 'Escape' && kbSnapshot) {
+        e.preventDefault();
+        e.stopPropagation();
+        if (kbSnapshot.cw === undefined) delete w.cw; else w.cw = kbSnapshot.cw;
+        if (kbSnapshot.rh === undefined) delete w.rh; else w.rh = kbSnapshot.rh;
+        w.size = kbSnapshot.size;
+        kbSnapshot = null;
+        save();
+        render();
+        const label = w.data.title || WIDGET_TYPES[w.type]?.name || 'widget';
+        announce(`Cancelled resizing ${label}`);
+        requestAnimationFrame(() => mounted.get(w.id)?.querySelector('.w-resize-handle')?.focus({ preventScroll: true }));
+        return;
+      }
+      const step = e.shiftKey ? 2 : 1;
+      const dirs = { ArrowRight: [step, 0], ArrowLeft: [-step, 0], ArrowDown: [0, step], ArrowUp: [0, -step] };
+      const d = dirs[e.key];
+      if (!d) return;
+      e.preventDefault();
+      e.stopPropagation();
+      if (!kbSnapshot) kbSnapshot = { cw: w.cw, rh: w.rh, size: w.size };
+      const res = resizeByStep(w, d[0], d[1]);
+      if (res.ok) {
+        requestAnimationFrame(() => mounted.get(w.id)?.querySelector('.w-resize-handle')?.focus({ preventScroll: true }));
+      } else {
+        showNoRoom(res.reason || 'Can’t resize further');
+      }
+    });
+
+    handle.addEventListener('pointerdown', (e) => {
+      if (e.button !== 0 || activeInteraction) return;
+      const c = getResizeConstraints(w.type, w);
+      if (!c.resizable) {
+        showNoRoom(c.reason || 'This widget has a fixed size');
+        return;
+      }
+      e.preventDefault();
+      e.stopPropagation();
+      getSelection()?.removeAllRanges();
+      startResize(el, handle, w, e);
+    });
+  }
+
+  function startResize(el, handle, w, e) {
+    if (activeInteraction) return;
+    activeInteraction = 'resize';
+    const pid = e.pointerId;
+    const x0 = e.clientX;
+    const y0 = e.clientY;
+    const startRect = el.getBoundingClientRect();
+    const startW = startRect.width;
+    const startH = startRect.height;
+    const g = grid();
+    const list = getList();
+    const c = getResizeConstraints(w.type, w);
+    const allowed = sizesOf(w.type).map(([id]) => id);
+    const label = w.data.title || WIDGET_TYPES[w.type]?.name || 'widget';
+    const gx = w.gx ?? 0;
+    const gy = w.gy ?? 0;
+    const maxCols = Math.max(c.minW, Math.min(c.maxW, g.across - gx));
+    const maxRows = Math.max(c.minH, Math.min(c.maxH, g.down - gy));
+    const limits = { minW: c.minW, minH: c.minH, maxW: maxCols, maxH: maxRows };
+
+    const minPxW = limits.minW * g.pitch - g.gap;
+    const minPxH = limits.minH * g.pitchY - g.gapY;
+    const maxPxW = limits.maxW * g.pitch - g.gap;
+    const maxPxH = limits.maxH * g.pitchY - g.gapY;
+
+    let ended = false;
+    let rafId = 0;
+    let lastX = x0;
+    let lastY = y0;
+    let activePlan = null;
+    let blockedReason = '';
+
+    try { handle.setPointerCapture(pid); } catch { /* synthetic/non-capturable pointer */ }
+    el.classList.add('resizing');
+    handle.classList.add('is-active');
+    document.body.classList.add('resizing-widget');
+    showZones(true);
+    const at = cellPx(g, { x: gx, y: gy });
+    slot.style.transform = `translate(${at.x}px, ${at.y}px)`;
+    slot.classList.add('on');
+    announce(`Resizing ${label}`);
+
+    const paintFrame = () => {
+      rafId = 0;
+      if (ended) return;
+      const rawPxW = Math.max(minPxW, Math.min(maxPxW, startW + (lastX - x0)));
+      const rawPxH = Math.max(minPxH, Math.min(maxPxH, startH + (lastY - y0)));
+      el.style.width = `${rawPxW}px`;
+      el.style.height = `${rawPxH}px`;
+      const snapped = snapResizeDims(rawPxW, rawPxH, g, limits);
+      if (!snapped) return;
+      const plan = planResize(g, list, w, snapped.cw, snapped.rh, { allowedSizes: allowed });
+      const folderOk = folderAllowsSize(w, snapped.cw, snapped.rh);
+      if (plan && folderOk) {
+        activePlan = plan;
+        blockedReason = '';
+      } else {
+        activePlan = null;
+        blockedReason = !folderOk
+          ? `Folder holds ${(w.data.ids || []).length} apps`
+          : 'Blocked by another widget or grid boundary';
+      }
+      slot.style.width = `${snapped.cw * g.pitch - g.gap}px`;
+      slot.style.height = `${snapped.rh * g.pitchY - g.gapY}px`;
+      slot.classList.toggle('is-blocked', !activePlan);
+      el.classList.toggle('is-resize-blocked', !activePlan);
+      el.dataset.resizeReadout = `${snapped.cw}×${snapped.rh}`;
+      cellsEl.style.setProperty('--mx', `${lastX - g.left}px`);
+      cellsEl.style.setProperty('--my', `${lastY - g.top}px`);
+    };
+
+    const scheduleFrame = () => { if (!rafId) rafId = requestAnimationFrame(paintFrame); };
+
+    const move = (ev) => {
+      if (ended || ev.pointerId !== pid) return;
+      lastX = ev.clientX;
+      lastY = ev.clientY;
+      scheduleFrame();
+    };
+
+    const cleanup = () => {
+      ended = true;
+      if (rafId) { cancelAnimationFrame(rafId); rafId = 0; }
+      if (activeInteraction === 'resize') activeInteraction = null;
+      try { if (handle.hasPointerCapture?.(pid)) handle.releasePointerCapture(pid); } catch { /* ignore */ }
+      removeEventListener('pointermove', move);
+      removeEventListener('pointerup', up);
+      removeEventListener('pointercancel', cancel);
+      removeEventListener('keydown', key, true);
+      removeEventListener('blur', cancel);
+      handle.removeEventListener('lostpointercapture', onLostCapture);
+      document.removeEventListener('visibilitychange', onVis);
+      document.body.classList.remove('resizing-widget');
+      el.classList.remove('resizing', 'is-resize-blocked');
+      delete el.dataset.resizeReadout;
+      el.style.width = '';
+      el.style.height = '';
+      handle.classList.remove('is-active');
+      slot.classList.remove('on', 'is-blocked');
+      showZones(false);
+    };
+
+    const cancel = (ev) => {
+      if (ended) return;
+      if (ev?.type === 'pointercancel' && ev.pointerId !== pid) return;
+      cleanup();
+      render();
+      announce(`Cancelled resizing ${label}`);
+    };
+
+    const onLostCapture = (ev) => {
+      if (ended || ev.pointerId !== pid) return;
+      cancel();
+    };
+
+    const onVis = () => { if (document.hidden) cancel(); };
+
+    const finish = () => {
+      if (ended) return;
+      // Ensure final snap matches exact pointer release coordinates
+      const rawPxW = Math.max(minPxW, Math.min(maxPxW, startW + (lastX - x0)));
+      const rawPxH = Math.max(minPxH, Math.min(maxPxH, startH + (lastY - y0)));
+      const snapped = snapResizeDims(rawPxW, rawPxH, g, limits);
+      const finalPlan = snapped && folderAllowsSize(w, snapped.cw, snapped.rh)
+        ? planResize(g, list, w, snapped.cw, snapped.rh, { allowedSizes: allowed })
+        : null;
+      const reason = blockedReason;
+      cleanup();
+      if (finalPlan) {
+        const [prevW, prevH] = cellsOf(w);
+        if (finalPlan.cw !== prevW || finalPlan.rh !== prevH) {
+          commitResize(w, finalPlan, label);
+        } else {
+          render();
+        }
+      } else {
+        render();
+        showNoRoom(reason || 'Can’t resize there');
+      }
+    };
+
+    const up = (ev) => { if (ev.pointerId === pid) { lastX = ev.clientX; lastY = ev.clientY; finish(); } };
+    const key = (ev) => {
+      if (ev.key !== 'Escape') return;
+      ev.preventDefault();
+      ev.stopPropagation();
+      cancel();
+    };
+
+    addEventListener('pointermove', move);
+    addEventListener('pointerup', up);
+    addEventListener('pointercancel', cancel);
+    addEventListener('keydown', key, true);
+    addEventListener('blur', cancel);
+    handle.addEventListener('lostpointercapture', onLostCapture);
+    document.addEventListener('visibilitychange', onVis);
+    paintFrame();
+  }
+
   /* ---------- right-click menu ---------- */
   const ctxMenu = document.createElement('div');
   ctxMenu.className = 'menu';
@@ -2371,7 +2718,7 @@ export function createWidgetLayer({ layer, getList, save, getBounds, getSettings
     ctxFor = w;
     ctxAt = { clientX: e.clientX, clientY: e.clientY, pointerId: -1 };
     // Folder: Add app first when the grid is full (no + tile left).
-    const folderFull = w.type === 'folder' && !w.data.compact && (w.data.ids || []).length >= folderCap(w.size);
+    const folderFull = w.type === 'folder' && !w.data.compact && (w.data.ids || []).length >= folderCap(w);
     // Other modes: "Move to Work" when there's one, "Move to…" (then pick) when there are several.
     const others = modes?.others() || [];
     const moveItem = others.length === 1

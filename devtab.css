@@ -1579,6 +1579,116 @@ dialog.settings .sp-pane .s-group.sp-filtered-out {
 .prj-cancel { background: rgba(127, 127, 127, 0.16); color: inherit; }
 .prj-save { background: var(--accent); color: var(--accent-contrast); }
 
+/* ---------- DevTab 2.0 Phase 2: Resizable Widgets ---------- */
+.widget[data-custom-size="true"] {
+  width: calc(var(--w-cw) * var(--wu) + (var(--w-cw) - 1) * var(--wg));
+  height: calc(var(--w-rh) * var(--wu) + (var(--w-rh) - 1) * var(--wgy, var(--wg)));
+}
+.w-resize-handle {
+  appearance: none;
+  position: absolute;
+  right: 2px;
+  bottom: 2px;
+  z-index: 6;
+  width: 22px;
+  height: 22px;
+  padding: 0;
+  border: 0;
+  border-radius: 0 0 calc(var(--radius-lg) - 2px) 0;
+  background: transparent;
+  color: var(--muted);
+  display: grid;
+  place-items: end end;
+  padding-right: 4px;
+  padding-bottom: 4px;
+  cursor: nwse-resize;
+  touch-action: none;
+  opacity: 0;
+  transition: opacity 0.16s ease, color 0.16s ease, background 0.16s ease, transform 0.16s var(--ease);
+}
+.w-resize-handle[hidden] {
+  display: none !important;
+}
+.w-resize-handle svg {
+  width: 11px;
+  height: 11px;
+  pointer-events: none;
+}
+.widget:hover .w-resize-handle,
+.widget:focus-within .w-resize-handle,
+.widget.resizing .w-resize-handle,
+.w-resize-handle:focus-visible {
+  opacity: 0.78;
+}
+.w-resize-handle:hover,
+.w-resize-handle.is-active,
+.w-resize-handle:focus-visible {
+  opacity: 1;
+  color: var(--accent);
+  background: radial-gradient(circle at 100% 100%, var(--accent-soft) 0%, transparent 72%);
+}
+.w-resize-handle:focus-visible {
+  outline: 2px solid var(--focus-ring);
+  outline-offset: -2px;
+}
+.widget.bg-dark .w-resize-handle {
+  color: rgba(255, 255, 255, 0.48);
+}
+.widget.bg-dark .w-resize-handle:hover,
+.widget.bg-dark .w-resize-handle.is-active,
+.widget.bg-dark .w-resize-handle:focus-visible {
+  color: var(--accent);
+}
+/* Keep To-do floating + button clear of the bottom-right resize handle */
+.widget.todo-widget[data-resizable="true"] .todo-fab {
+  right: 22px;
+  bottom: 14px;
+}
+/* Active resize visual state & readout pill */
+body.resizing-widget,
+body.resizing-widget * {
+  cursor: nwse-resize !important;
+  user-select: none !important;
+  -webkit-user-select: none !important;
+}
+body.resizing-widget img,
+body.resizing-widget a {
+  -webkit-user-drag: none;
+}
+.widget.resizing {
+  z-index: 26;
+  transition: box-shadow 0.16s ease, border-color 0.16s ease !important;
+  border-color: var(--accent);
+  box-shadow: var(--dt-shadow-lift);
+}
+.widget.resizing::after {
+  content: attr(data-resize-readout);
+  position: absolute;
+  right: 26px;
+  bottom: 8px;
+  z-index: 7;
+  padding: 2px 7px;
+  border-radius: 999px;
+  background: var(--dt-elevated);
+  border: 1px solid var(--dt-hairline-strong);
+  color: var(--text);
+  font: 600 10.5px/1.4 Inter, system-ui, sans-serif;
+  font-variant-numeric: tabular-nums;
+  pointer-events: none;
+  box-shadow: var(--dt-shadow-card);
+}
+.widget.is-resize-blocked {
+  border-color: #ef4444;
+  box-shadow: 0 0 0 2px rgba(239, 68, 68, 0.35), var(--dt-shadow-panel);
+}
+.w-slot.is-blocked {
+  background: rgba(239, 68, 68, 0.16);
+  border-color: #ef4444;
+}
+.widget.w-just-resized {
+  transition: width 0.2s var(--ease), height 0.2s var(--ease), box-shadow 0.2s ease;
+}
+
 @media (max-width: 720px) {
   .prod-strip { display: none; }
 }
@@ -1588,9 +1698,12 @@ dialog.settings .sp-pane .s-group.sp-filtered-out {
   .widget,
   .widget.holding,
   .widget.dragging,
+  .widget.resizing,
+  .widget.w-just-resized,
   .widget.w-displaced,
   .w-slot,
   .w-drag-handle,
+  .w-resize-handle,
   .tile,
   .round-btn,
   dialog.settings,
