@@ -9,7 +9,7 @@ export const AI_SHORTCUTS = [
   { cmd: '/github', aliases: ['/gh'], name: 'GitHub', kind: 'web', url: (q) => `https://github.com/search?q=${encodeURIComponent(q)}` },
   { cmd: '/youtube', aliases: ['/yt'], name: 'YouTube', kind: 'web', url: (q) => `https://www.youtube.com/results?search_query=${encodeURIComponent(q)}` },
   { cmd: '/google', aliases: ['/g'], name: 'Google', kind: 'web', url: (q) => `https://www.google.com/search?q=${encodeURIComponent(q)}` },
-  { cmd: '/ai', aliases: [], name: 'DevTab AI', kind: 'ai' },
+  { cmd: '/ai', aliases: [], name: 'SmartTabs AI', kind: 'ai' },
   { cmd: '/task', aliases: [], name: 'Draft task', kind: 'draft-task' },
   { cmd: '/tasks', aliases: ['/overdue'], name: 'View tasks', kind: 'local-tasks' },
   { cmd: '/projects', aliases: [], name: 'View projects', kind: 'local-projects' },

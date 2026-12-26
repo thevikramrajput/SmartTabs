@@ -20,6 +20,7 @@
 - **Manual Chrome:** Watch a real YouTube video >60s, confirm card appears with thumbnail/channel/%/resume `&t=`, switch videos via SPA navigation, delete one item, clear history, verify incognito/disabled toggle records nothing, verify Prime/Netflix/Hotstar unaffected.
 
 ### Phase 4 — Advanced Spotify Widget
+> **SUPERSEDED:** Direct PKCE / Client ID test expectations below are superseded by [PHASE4_SPOTIFY_IMPLEMENTATION_PLAN.md](./PHASE4_SPOTIFY_IMPLEMENTATION_PLAN.md) (Phases 4.1–4.6).
 - **Automated (MOCKED HTTP):** PKCE code verifier/challenge (`S256`) + `state` verification, token refresh, play/pause/prev/next/seek/volume request formatting, recently played & playlist parsing, `401`/`403` (Free account)/`404` (no active device)/`429` rate-limit fallbacks, `safeHttpUrl()` on artwork/links, backup exclusion of `spotify:auth`.
 - **Manual Chrome (requires user Spotify Client ID + Premium):** Real PKCE sign-in, active device playback control, playlist selection, disconnecting clears `spotify:auth`, Free account or no active device shows honest fallback.
 

@@ -128,7 +128,7 @@ function ensurePanel() {
   panel = document.createElement('aside');
   panel.className = 'ai-drawer';
   panel.setAttribute('role', 'dialog');
-  panel.setAttribute('aria-label', 'DevTab AI Assistant');
+  panel.setAttribute('aria-label', 'SmartTabs AI Assistant');
   panel.hidden = true;
   panel.innerHTML = `
     <header class="ai-head">
@@ -148,7 +148,7 @@ function ensurePanel() {
     <div class="ai-chips"></div>
     <div class="ai-log" role="log" aria-live="polite"></div>
     <form class="ai-form" autocomplete="off">
-      <textarea class="ai-input" rows="2" maxlength="4000" placeholder="Ask DevTab AI or paste code… (Ctrl/⌘+Enter to send)" aria-label="AI prompt"></textarea>
+      <textarea class="ai-input" rows="2" maxlength="4000" placeholder="Ask SmartTabs AI or paste code… (Ctrl/⌘+Enter to send)" aria-label="AI prompt"></textarea>
       <div class="ai-form-foot">
         <span class="ai-ctx-note"></span>
         <div class="ai-form-btns">

@@ -19,6 +19,11 @@ export function measure(els, key = (el) => el) {
   return m;
 }
 
+const zoomOf = (el) => {
+  const z = parseFloat(getComputedStyle(el).zoom);
+  return Number.isFinite(z) && z > 0 ? z : 1;
+};
+
 export function play(before, els, { key = (el) => el, enter = true, duration = 560 } = {}) {
   if (reducedMotion()) return;
   for (const el of els) {
@@ -26,7 +31,8 @@ export function play(before, els, { key = (el) => el, enter = true, duration = 5
     if (!a) continue;
     const b = before.get(key(el));
     if (b) {
-      const dx = b.left - a.left, dy = b.top - a.top;
+      const z = zoomOf(el);
+      const dx = (b.left - a.left) / z, dy = (b.top - a.top) / z;
       if (Math.abs(dx) < 0.5 && Math.abs(dy) < 0.5) continue;
       el.animate([{ transform: `translate(${dx}px, ${dy}px)` }, { transform: 'translate(0, 0)' }],
         { duration, easing: SPRING, composite: 'add' });

@@ -1,61 +1,46 @@
-<p align="center"><img src="assets/logo.png" width="112" height="112" alt="DevTab logo"></p>
+<p align="center"><img src="assets/logo.png" width="112" height="112" alt="SmartTabs logo"></p>
 
-<h1 align="center">DevTab</h1>
+<h1 align="center">SmartTabs</h1>
 
-<p align="center"><b>A minimal, developer-focused Chrome new-tab workspace.</b></p>
-
-<p align="center">
-  <a href="https://github.com/thevikramrajput/DevTab/releases/download/v1.0.1-rc1/DevTab-1.0.1-rc1.zip"><img src="https://img.shields.io/badge/Download-DevTab%20ZIP%20(v1.0.1--rc1)-6366f1?style=for-the-badge&logo=googlechrome&logoColor=white" alt="Download DevTab ZIP"></a>
-</p>
+<p align="center"><b>A minimal, privacy-first, developer-focused Chrome new-tab workspace with an optional native Side Panel AI assistant.</b></p>
 
 <p align="center">
-  <img src="assets/icon128.png" width="0" height="0" alt="">
   <img src="https://img.shields.io/badge/Chrome-Manifest%20V3-4285F4?logo=googlechrome&logoColor=white" alt="Chrome Manifest V3">
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-green" alt="MIT license"></a>
-  <img src="https://img.shields.io/badge/version-1.0.1--rc1-6366f1" alt="Version 1.0.1-rc1">
+  <img src="https://img.shields.io/badge/version-1.0.1-6366f1" alt="Version 1.0.1">
 </p>
 
 ---
 
 ## Status
 
-**DevTab `1.0.1-rc1` (Phases 1–7 complete, pending final manual Chrome QA before `1.0.0` stable/publish):**
+**SmartTabs `1.0.1` (Phase 5 complete — offline/headless QA verified; pending final 10-minute desktop Chrome sign-off and backend `SEC-ROT-01` rotation before public release):**
 
-- **Phase 1 — Foundation & Branding:** DevTab identity & icon set (`16/32/48/128`), Dark/Light/System themes + accent colour, isolated upstream updater, strict privacy-safe backup export allowlist.
-- **Phase 2 — UI Redesign & Drag-and-Drop:** `devtab.css` design system, Hold & Drag widget rearrangement (`js/widget-layout.js`) with live displacement, keyboard Arrow repositioning & `Position…` menu, redesigned two-column Settings sidebar + search.
-- **Phase 3 — Productivity Upgrade:** Upgraded To-do (priority, due dates, categories, descriptions, filters, undo delete, safe drag/dblclick), Pomodoro (reliable timestamp catch-up, midnight rollover, zero idle loop, `todayMinutes`), Notes (search, autosave status, markdown shortcuts), Quick Capture (`+ To-do`, `→ Note`, recent history), Calendar/Agenda (`Today` jump, refresh/retry, `safeHttpUrl()`), optional local-only Productivity Overview strip.
-- **Phase 4 — Developer Workspace:** Hardened GitHub widget (safe DOM rendering, `ghcache:*` storage, optional public Repos/Both views, `429`/timeout handling), hardened GitLab/Jira (`safeHttpUrl()`, `escapeRegExp()`, timeouts), local-first **Projects** widget (`15` total widget types), App Folder cross-mode drop fix, Dock multi-mode `swap-mode` fix.
-- **Phase 5 — Personalisation:** `Settings → Appearance → New Tab Favicon` (`DevTab Default`, validated `Custom Icon`, `Browser Default`), wallpaper brightness & upload validation, Look Presets (up to 6), safe non-destructive reset controls.
-- **Phase 6 — Optional AI & Integrations:** Disabled by default (`aiEnabled: false`), lazy-loaded AI Assistant drawer, explicit slash-command launchers (`/gpt`, `/claude`, `/gemini`, `/perplexity`, `/gh`, `/yt`, `/g`, `/ai`, `/task`, `/tasks`, `/projects`), provider-independent adapter (OpenAI-compatible, Gemini, Custom HTTPS / localhost), opt-in context minimisation, draft-before-save task cards.
-- **Phase 7 — Final QA & Release Prep:** Security audit (`0` Critical/High issues; hardened Pinterest RSS URLs), performance audit, release packaging (`dist/DevTab-1.0.1-rc1.zip`, independently verified), installation & privacy documentation.
+- **Workspace & Core Features (Phases 1–5):** SmartTabs branding & icon set (`16/32/48/128`), Dark/Light/System themes + accent colours, layered hero clock behind built-in & custom **3D Wallpaper Engine** photos, unified search bar (`15` engines + slash commands), App Dock (`Bar`/`Drawer`), up to `5` Modes/Profiles, Hold & Drag widget grid, customizable **New Tab Favicon**, and **16 widgets** (To-do, World Clock, App Folder, Pinterest, Pomodoro, Notes + `#notes` overlay, Sticky Note/Quick Capture, Calendar, Events ICS, GitHub, Weather, GitLab, Jira, Gmail Accounts, Projects, and optional Spotify BYOSA).
+- **Optional SmartTabs AI Side Panel (Phases 4.5B–4.5E & Phase 5):** Disabled / opt-in by default with zero background LLM calls. Supports **6 provider types** (OpenAI-compatible, Google Gemini, OpenRouter, Ollama, LM Studio, Custom OpenAI-compatible URL), **AES-GCM-256 encrypted local API key vault** (`smarttabs-ai-vault` IndexedDB), Dark & Light theme sync, first-run `Open Settings → AI` onboarding, local conversation threads (`ai:threads`, backup-excluded), pure-DOM safe Markdown, **Agent Task Mode** (bounded Plan → Execute → Verify → Recover), and **29 allowlisted tools** (`21` widget + `8` safe browser actions) gated by one-time contextual approvals.
 
-See [`docs/INSTALLATION.md`](docs/INSTALLATION.md), [`docs/PRIVACY.md`](docs/PRIVACY.md), [`docs/AI_PROVIDER_SETUP.md`](docs/AI_PROVIDER_SETUP.md), [`docs/CHANGELOG.md`](docs/CHANGELOG.md), and [`docs/PHASE7_QA_REPORT.md`](docs/PHASE7_QA_REPORT.md).
+See [`docs/INSTALLATION.md`](docs/INSTALLATION.md), [`docs/PRIVACY.md`](docs/PRIVACY.md), [`docs/AI_PROVIDER_SETUP.md`](docs/AI_PROVIDER_SETUP.md), [`docs/AI_PRIVACY_AND_SECURITY.md`](docs/AI_PRIVACY_AND_SECURITY.md), [`docs/CHANGELOG.md`](docs/CHANGELOG.md), and [`docs/RELEASE_CHECKLIST.md`](docs/RELEASE_CHECKLIST.md).
 
 ## Install in Chrome (Load unpacked)
 
-1. **[Download DevTab ZIP (v1.0.1-rc1)](https://github.com/thevikramrajput/DevTab/releases/download/v1.0.1-rc1/DevTab-1.0.1-rc1.zip)** and extract it to a permanent folder.
+1. Extract the SmartTabs ZIP to a permanent folder (or use the `BetterTab/` folder directly from this repository).
 2. Open `chrome://extensions` and turn on **Developer mode** (top right).
-3. Click **Load unpacked** and select the extracted folder that has **`manifest.json` directly inside it** (next to `assets`, `js`, and `vendor`).
+3. Click **Load unpacked** and select the folder that has **`manifest.json` directly inside it** (next to `assets`, `js`, and `vendor`).
 4. Open a new tab and choose **Keep it** if Chrome asks.
 
 There is no build step — edit a file, click **↻ Reload** on the extension card, and open a new tab.
 
-## Preserved Features (from BetterTab)
+To create a clean Web Store-ready archive from the workspace root:
 
-- Layered hero clock behind built-in and custom 3D wallpapers (plus top-bar mini clock)
-- On-device **3D Wallpaper Engine** (optional ~27 MB Depth Anything V2 Small ONNX model)
-- App dock (`Bar` and `Drawer` modes), automatic 6-step icon discovery, drag-to-reorder, and keyboard navigation
-- Unified search bar with 15 engines (Google, Claude, ChatGPT, Gemini, Perplexity, YouTube, GitHub, and more)
-- Modes/profiles (`Chill`, `Work`, up to 5 modes) with optional separate setups
-- 14 widgets: To-do, World clock, App folder, Pinterest, Pomodoro, Notes, Sticky note, Calendar, Events (ICS), GitHub contributions, Weather, GitLab, Jira, and Gmail accounts
-- Built-in Notes overlay app (`#notes`)
-- Optional Keep watching integrations (Prime Video, Netflix, JioHotstar)
-- Dynamic declarative settings panel with Advanced toggle
-- Privacy-safe JSON backup export/import and recovery screen
+```powershell
+node scripts/pack-smarttabs.mjs SmartTabs-1.0.1.zip
+```
 
 ## Privacy & Permissions
 
-DevTab has no backend, analytics, or tracking. All settings, notes, widgets, wallpapers, and integration tokens stay local in your browser.
+SmartTabs core workspace features have **zero analytics, zero telemetry, and zero YouTube tracking**. Settings, notes, widgets, wallpapers, and local integration configs stay in your browser. The **optional Spotify BYOSA integration** routes through a separate hosted backend (`smarttabs-auth`) so Spotify secrets and tokens remain server-side; Spotify is **permanently isolated** from the AI Side Panel and all AI tools.
+
+`<all_urls>` has been **removed**. SmartTabs declares strictly **17 narrow integration origins** plus on-demand optional permissions:
 
 | Permission | Purpose |
 | --- | --- |
@@ -64,7 +49,11 @@ DevTab has no backend, analytics, or tracking. All settings, notes, widgets, wal
 | `geolocation` | Local weather, only if you choose **Use my location** |
 | `identity` | Optional Pinterest OAuth sign-in |
 | `declarativeNetRequestWithHostAccess` | Prevents browser Basic auth popups during silent Gmail account slot checks |
-| `<all_urls>` | Discover app icons from user-added sites and run optional Keep watching content scripts |
+| `sidePanel`, `activeTab`, `scripting` | Native SmartTabs AI Side Panel and user-initiated inspection/actions on explicitly attached tabs |
+| `tabs` *(optional)* | Requested **only** when clicking **Attach tabs** in the Side Panel |
+| `debugger` *(optional, unused)* | Reserved optional declaration; never requested or used |
+| `host_permissions` (`17` origins) | Narrow allowlist for Gmail, GitHub, GitLab, Atlassian/Jira, Open-Meteo, Pinterest, iTunes, Google Favicons, Hugging Face, OpenAI, Gemini, and OpenRouter |
+| `optional_host_permissions` (`https://*/*`, `http://*/*`) | Requested **one single origin at a time** when attaching a tab (never `<all_urls>`, loopback excluded from defaults) |
 
 ## Acknowledgements
 

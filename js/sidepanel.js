@@ -1,0 +1,1154 @@
+// SmartTabs Native Chrome Side Panel controller (Phase 4.5B + 4.5C + 4.5D).
+// - Local session conversation ONLY (no persistent cross-session memory, no backend sync).
+// - Zero automatic LLM calls, zero background scraping, zero autonomous browser workflows.
+// - Explicit Tab Picker requests optional `tabs` permission only when clicked (0 tabs by default).
+// - Allowlisted widget tools & safe browser actions pause for one-time contextual approval.
+// - Safe textContent / fenced-code rendering ONLY (never executes HTML from model or page output).
+import {
+  AI_PROVIDERS_KEY,
+  AI_ACTIVE_PROVIDER_KEY,
+  SYSTEM_PROMPT,
+  deleteAiThread,
+  isAiConfigured,
+  loadAiProviders,
+  loadAiThreads,
+  saveAiThread,
+  setActiveAiProvider,
+  toPublicProviderSummary,
+  upsertAiProvider,
+} from './ai-service.js';
+import { createApprovalRegistry } from './ai/action-risk.js';
+import { registerBrowserActionTools, resolveInstantOpenCommand } from './ai/browser-actions.js';
+import { createElementRefStore, formatPerceptionForModel } from './ai/dom-perception.js';
+import { runAgentTask } from './ai/orchestrator.js';
+import { createProviderAdapter } from './ai/provider-registry.js';
+import { renderSafeMarkdown } from './ai/safe-markdown.js';
+import { createStreamingChatController } from './ai/streaming-chat.js';
+import {
+  MAX_SELECTED_TABS,
+  buildSelectedTabsContext,
+  ensureOptionalTabsPermission,
+  ensureTabOriginPermission,
+  extractTabSnapshot,
+  listEligibleBrowserTabs,
+  redactTabErrorMessage,
+} from './ai/tab-context.js';
+import { runBoundedToolTurn } from './ai/tool-loop.js';
+import { applyTheme, watchSystemTheme } from './theme.js';
+import { createWidgetToolRegistry } from './ai/widget-tools.js';
+
+const $ = (id) => document.getElementById(id);
+
+const statusEl = $('providerStatus');
+const providerSelect = $('providerSelect');
+const modelSelect = $('modelSelect');
+const modelBadge = $('modelBadge');
+const threadsBtn = $('threadsBtn');
+const threadsPanel = $('threadsPanel');
+const threadsCloseBtn = $('threadsCloseBtn');
+const threadsList = $('threadsList');
+const pickTabsBtn = $('pickTabsBtn');
+const inspectPageBtn = $('inspectPageBtn');
+const toolsToggle = $('toolsToggle');
+const agentModeToggle = $('agentModeToggle');
+const sharedTabsBar = $('sharedTabsBar');
+const sharedTabsList = $('sharedTabsList');
+const clearTabsBtn = $('clearTabsBtn');
+const pageInspectPanel = $('pageInspectPanel');
+const inspectTitle = $('inspectTitle');
+const inspectStatus = $('inspectStatus');
+const inspectMeta = $('inspectMeta');
+const toggleElementsBtn = $('toggleElementsBtn');
+const refreshInspectBtn = $('refreshInspectBtn');
+const inspectElementsList = $('inspectElementsList');
+const agentPlanPanel = $('agentPlanPanel');
+const agentPlanState = $('agentPlanState');
+const agentPlanList = $('agentPlanList');
+const quickChips = $('quickChips');
+const chipCompare = $('chipCompare');
+const messagesEl = $('messages');
+const emptyState = $('emptyState');
+const emptySetupCard = $('emptySetupCard');
+const emptyReadyHint = $('emptyReadyHint');
+const emptySettingsBtn = $('emptySettingsBtn');
+const errorBanner = $('errorBanner');
+const promptInput = $('promptInput');
+const sendBtn = $('sendBtn');
+const stopBtn = $('stopBtn');
+const newChatBtn = $('newChatBtn');
+const clearChatBtn = $('clearChatBtn');
+const settingsBtn = $('settingsBtn');
+const confirmModal = $('confirmModal');
+const confirmCancel = $('confirmCancel');
+const confirmOk = $('confirmOk');
+const tabPickerModal = $('tabPickerModal');
+const tabPickerError = $('tabPickerError');
+const tabPickerList = $('tabPickerList');
+const tabPickerCancel = $('tabPickerCancel');
+const tabPickerApply = $('tabPickerApply');
+const toolApprovalModal = $('toolApprovalModal');
+const toolApprovalTitle = $('toolApprovalTitle');
+const toolApprovalBadge = $('toolApprovalBadge');
+const toolApprovalSummary = $('toolApprovalSummary');
+const toolApprovalToolName = $('toolApprovalToolName');
+const toolApprovalPreview = $('toolApprovalPreview');
+const toolApprovalArgs = $('toolApprovalArgs');
+const toolApprovalDeny = $('toolApprovalDeny');
+const toolApprovalApprove = $('toolApprovalApprove');
+const navResumeModal = $('navResumeModal');
+const navResumeText = $('navResumeText');
+const navResumeStop = $('navResumeStop');
+const navResumeContinue = $('navResumeContinue');
+const composerMeta = $('composerMeta');
+
+const chatCtrl = createStreamingChatController();
+const toolRegistry = createWidgetToolRegistry();
+const refStore = createElementRefStore();
+const approvalStore = createApprovalRegistry();
+const auditTrail = []; // Non-sensitive action audit entries (session memory only)
+
+let providers = [];
+let activeProviderId = '';
+let threads = [];
+let conversationId = makeConvId();
+let messages = []; // Active session only
+let selectedTabs = []; // Explicitly attached read-only snapshots: { id, title, origin, url, snapshot }
+let availableTabs = []; // Last queried tabs while picker is open
+let latestInspectionTabId = null;
+let inspectionStatusLabel = 'FRESH'; // FRESH | STALE | DETACHED
+let activeToolAbort = null;
+let pendingApprovalResolve = null;
+let pendingApprovalContext = null;
+let pendingNavResumeResolve = null;
+
+function getAttachedTab(requestedTabId) {
+  if (!selectedTabs.length) return null;
+  if (typeof requestedTabId === 'number') {
+    return selectedTabs.find((t) => t.id === requestedTabId) || null;
+  }
+  return selectedTabs[0];
+}
+
+registerBrowserActionTools({
+  registry: toolRegistry,
+  refStore,
+  approvalStore,
+  getAttachedTab,
+  getAllAttachedTabs: () => [...selectedTabs],
+  checkOriginPermission: (origin) => ensureTabOriginPermission(origin, { request: false }),
+  onAuditEvent: (entry) => {
+    auditTrail.push(entry);
+    if (auditTrail.length > 50) auditTrail.shift();
+  },
+});
+
+function makeConvId() {
+  return `conv_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`;
+}
+
+function activeProvider() {
+  return providers.find((p) => p.id === activeProviderId) || null;
+}
+
+function isAnyRunning() {
+  return chatCtrl.isRunning() || Boolean(activeToolAbort);
+}
+
+function showError(msg) {
+  errorBanner.textContent = msg || '';
+  errorBanner.hidden = !msg;
+}
+
+function renderSafeContent(target, text) {
+  renderSafeMarkdown(target, text);
+}
+
+function formatPreviewJson(value) {
+  try {
+    const s = JSON.stringify(value, null, 2);
+    return s.length > 900 ? `${s.slice(0, 900)}\n…` : s;
+  } catch {
+    return String(value ?? '');
+  }
+}
+
+function createToolCardNode(event) {
+  const status = String(event?.status || 'running');
+  const card = document.createElement('details');
+  card.className = `sp-tool-card is-${status.replace(/[^a-z0-9_]/gi, '')}`;
+  if (status === 'error' || status === 'denied' || status === 'awaiting_approval') {
+    card.open = true;
+  }
+
+  const head = document.createElement('summary');
+  head.className = 'sp-tool-card-head';
+  const name = document.createElement('span');
+  name.className = 'sp-tool-card-name';
+  name.textContent = String(event?.name || 'tool');
+  const badge = document.createElement('span');
+  badge.className = 'sp-tool-status';
+  badge.textContent = status.replace(/_/g, ' ');
+  head.append(name, badge);
+  card.append(head);
+
+  const summaryText = event?.summary || event?.message || event?.error?.message || event?.outcome?.error?.message || '';
+  if (summaryText) {
+    const sum = document.createElement('p');
+    sum.className = 'sp-tool-card-summary';
+    sum.textContent = String(summaryText);
+    card.append(sum);
+  }
+
+  const detail = event?.outcome?.ok
+    ? event.outcome.data
+    : (event?.outcome?.error || event?.error || event?.args || null);
+  if (detail && Object.keys(detail).length > 0) {
+    const pre = document.createElement('pre');
+    pre.className = 'sp-tool-card-pre';
+    pre.textContent = formatPreviewJson(detail);
+    card.append(pre);
+  }
+  return card;
+}
+
+function createMessageNode(msg) {
+  if (msg.role === 'tool') {
+    return { art: createToolCardNode(msg.event), body: null };
+  }
+  const art = document.createElement('article');
+  art.className = `sp-msg ${msg.role}${msg.streaming ? ' is-streaming' : ''}`;
+  const head = document.createElement('div');
+  head.className = 'sp-msg-head';
+  const role = document.createElement('span');
+  role.className = 'sp-msg-role';
+  role.textContent = msg.role === 'user' ? 'You' : (msg.model ? `Assistant · ${msg.model}` : 'Assistant');
+  head.append(role);
+  if (msg.role === 'assistant' && msg.text) {
+    const copy = document.createElement('button');
+    copy.type = 'button';
+    copy.className = 'sp-copy-btn';
+    copy.textContent = 'Copy';
+    copy.addEventListener('click', async () => {
+      try {
+        await navigator.clipboard.writeText(msg.text || '');
+        copy.textContent = 'Copied';
+        setTimeout(() => { copy.textContent = 'Copy'; }, 1200);
+      } catch { /* ignore */ }
+    });
+    head.append(copy);
+  }
+  const body = document.createElement('div');
+  renderSafeContent(body, msg.text || '');
+  art.append(head, body);
+  return { art, body };
+}
+
+function renderPlanPanel(state, plan) {
+  if (!Array.isArray(plan) || !plan.length) {
+    agentPlanPanel.hidden = true;
+    return;
+  }
+  agentPlanPanel.hidden = false;
+  agentPlanState.textContent = String(state || 'executing').replace(/_/g, ' ');
+  agentPlanList.replaceChildren();
+  for (const step of plan) {
+    const li = document.createElement('li');
+    li.className = `sp-plan-step is-${String(step.status || 'pending')}`;
+    li.textContent = `${step.title} (${step.status || 'pending'})`;
+    agentPlanList.append(li);
+  }
+}
+
+function renderThreadsList() {
+  threadsList.replaceChildren();
+  if (!threads.length) {
+    const empty = document.createElement('div');
+    empty.className = 'sp-picker-empty';
+    empty.textContent = 'No saved local chats yet.';
+    threadsList.append(empty);
+    return;
+  }
+  for (const t of threads) {
+    const row = document.createElement('div');
+    row.className = 'sp-thread-row';
+    const open = document.createElement('button');
+    open.type = 'button';
+    open.className = `sp-thread-open${t.id === conversationId ? ' is-active' : ''}`;
+    open.textContent = t.title || 'Conversation';
+    open.addEventListener('click', () => {
+      stopActiveRequests();
+      conversationId = t.id;
+      messages = (t.messages || []).map((m) => ({ ...m }));
+      agentPlanPanel.hidden = true;
+      threadsPanel.hidden = true;
+      threadsBtn.setAttribute('aria-expanded', 'false');
+      renderAllMessages();
+    });
+    const del = document.createElement('button');
+    del.type = 'button';
+    del.className = 'sp-thread-del';
+    del.textContent = '×';
+    del.setAttribute('aria-label', `Delete thread ${t.title || 'conversation'}`);
+    del.addEventListener('click', async () => {
+      threads = await deleteAiThread(t.id);
+      if (t.id === conversationId) startNewConversation();
+      renderThreadsList();
+    });
+    row.append(open, del);
+    threadsList.append(row);
+  }
+}
+
+async function persistActiveThread() {
+  const clean = messages.filter((m) => (m.role === 'user' || m.role === 'assistant') && m.text);
+  if (!clean.length) return;
+  threads = await saveAiThread({ id: conversationId, messages: clean });
+  if (!threadsPanel.hidden) renderThreadsList();
+}
+
+function resolveNavResume(resume) {
+  navResumeModal.hidden = true;
+  if (pendingNavResumeResolve) {
+    const fn = pendingNavResumeResolve;
+    pendingNavResumeResolve = null;
+    fn(Boolean(resume));
+  }
+}
+
+function askNavigationResume({ urlAfter }) {
+  resolveNavResume(false);
+  navResumeText.textContent = `The previous action navigated to ${urlAfter || 'a new page'}. Old element references were cleared. Continue?`;
+  navResumeModal.hidden = false;
+  navResumeStop.focus();
+  return new Promise((resolve) => {
+    pendingNavResumeResolve = resolve;
+  });
+}
+
+function renderAllMessages() {
+  messagesEl.replaceChildren();
+  if (!messages.length) {
+    messagesEl.append(emptyState);
+    return;
+  }
+  for (const m of messages) {
+    messagesEl.append(createMessageNode(m).art);
+  }
+  messagesEl.scrollTop = messagesEl.scrollHeight;
+}
+
+function renderInspectionPanel() {
+  if (latestInspectionTabId === null) {
+    pageInspectPanel.hidden = true;
+    return;
+  }
+  const rec = refStore.getInspection(latestInspectionTabId);
+  if (!rec) {
+    pageInspectPanel.hidden = inspectionStatusLabel === 'FRESH';
+    inspectTitle.textContent = 'Page inspection invalidated';
+    inspectStatus.textContent = inspectionStatusLabel;
+    inspectStatus.className = `sp-inspect-status is-${inspectionStatusLabel.toLowerCase()}`;
+    inspectMeta.textContent = 'Tab navigated, changed, or detached. Click Re-inspect to refresh.';
+    inspectElementsList.replaceChildren();
+    inspectElementsList.hidden = true;
+    toggleElementsBtn.textContent = 'Show elements';
+    toggleElementsBtn.setAttribute('aria-expanded', 'false');
+    return;
+  }
+
+  const effectiveState = rec.stale ? 'STALE' : inspectionStatusLabel;
+  pageInspectPanel.hidden = false;
+  inspectTitle.textContent = rec.title || rec.origin;
+  inspectStatus.textContent = effectiveState;
+  inspectStatus.className = `sp-inspect-status is-${effectiveState.toLowerCase()}`;
+  inspectMeta.textContent = `${rec.sanitizedUrl} · ${rec.elements.length} element(s) · ${rec.forms.length} form(s)`;
+
+  inspectElementsList.replaceChildren();
+  for (const el of rec.elements) {
+    const row = document.createElement('div');
+    row.className = 'sp-el-row';
+    const top = document.createElement('div');
+    top.className = 'sp-el-top';
+    const refSpan = document.createElement('span');
+    refSpan.className = 'sp-el-ref';
+    refSpan.textContent = el.ref;
+    const pill = document.createElement('span');
+    const riskKey = String(el.riskCategory || 'PROHIBITED').toLowerCase();
+    pill.className = `sp-risk-pill is-${riskKey}`;
+    pill.textContent = el.riskCategory || 'PROHIBITED';
+    top.append(refSpan, pill);
+    const desc = document.createElement('span');
+    desc.className = 'sp-el-desc';
+    desc.textContent = `${el.tag}${el.type ? `[${el.type}]` : ''} · ${el.label || el.ariaLabel || el.text || el.tag}`;
+    const flags = [];
+    if (el.disabled) flags.push('disabled');
+    if (el.readOnly) flags.push('read-only');
+    if (el.sensitive) flags.push('sensitive-redacted');
+    if (el.isSubmitControl) flags.push('submit-blocked');
+    if (el.isExternalLink) flags.push('external');
+    const sub = document.createElement('span');
+    sub.className = 'sp-el-sub';
+    sub.textContent = [el.href || el.role, flags.join(', ')].filter(Boolean).join(' · ');
+    row.append(top, desc, sub);
+    inspectElementsList.append(row);
+  }
+}
+
+function renderSharedTabs() {
+  sharedTabsList.replaceChildren();
+  inspectPageBtn.disabled = !selectedTabs.length;
+  if (chipCompare) chipCompare.disabled = selectedTabs.length < 2;
+  if (!selectedTabs.length) {
+    sharedTabsBar.hidden = true;
+    pickTabsBtn.textContent = 'Attach tabs';
+    latestInspectionTabId = null;
+    refStore.clear();
+    approvalStore.clear();
+    renderInspectionPanel();
+    return;
+  }
+  sharedTabsBar.hidden = false;
+  pickTabsBtn.textContent = `Attach tabs (${selectedTabs.length})`;
+  for (const tab of selectedTabs) {
+    const chip = document.createElement('span');
+    chip.className = 'sp-tab-chip';
+    chip.title = `${tab.title} — ${tab.origin}`;
+    const label = document.createElement('span');
+    label.className = 'sp-tab-chip-label';
+    label.textContent = tab.title || tab.origin;
+    const rm = document.createElement('button');
+    rm.type = 'button';
+    rm.className = 'sp-tab-chip-rm';
+    rm.textContent = '×';
+    rm.setAttribute('aria-label', `Remove tab ${tab.title || tab.origin}`);
+    rm.addEventListener('click', () => {
+      selectedTabs = selectedTabs.filter((t) => t.id !== tab.id);
+      refStore.invalidateTab(tab.id);
+      if (latestInspectionTabId === tab.id) {
+        latestInspectionTabId = selectedTabs[0]?.id ?? null;
+        inspectionStatusLabel = 'STALE';
+      }
+      renderSharedTabs();
+      renderInspectionPanel();
+    });
+    chip.append(label, rm);
+    sharedTabsList.append(chip);
+  }
+}
+
+function appendPreviewRow(parent, k, v) {
+  const row = document.createElement('div');
+  row.className = 'sp-approval-preview-row';
+  const keyEl = document.createElement('span');
+  keyEl.className = 'sp-approval-preview-k';
+  keyEl.textContent = k;
+  const valEl = document.createElement('span');
+  valEl.className = 'sp-approval-preview-v';
+  valEl.textContent = String(v ?? '');
+  row.append(keyEl, valEl);
+  parent.append(row);
+}
+
+function resolvePendingApproval(approved) {
+  toolApprovalModal.hidden = true;
+  const ctx = pendingApprovalContext;
+  pendingApprovalContext = null;
+  if (pendingApprovalResolve) {
+    const fn = pendingApprovalResolve;
+    pendingApprovalResolve = null;
+    if (approved) {
+      const approvalToken = ctx ? approvalStore.issue(ctx) : '';
+      fn({ approved: true, approvalToken });
+    } else {
+      fn({ approved: false, approvalToken: '' });
+    }
+  }
+}
+
+function requestToolApproval({ name, mode, riskCategory, summary, args, preview, approvalContext }) {
+  resolvePendingApproval(false);
+  const isDelete = mode === 'delete';
+  const effRisk = riskCategory || (isDelete ? 'DELETE' : 'MODERATE');
+  const riskClass = effRisk === 'LOW' ? 'is-low' : isDelete ? 'is-delete' : 'is-moderate';
+  toolApprovalTitle.textContent = isDelete
+    ? 'Confirm permanent deletion?'
+    : preview ? `Approve: ${preview.actionType}?` : 'Approve action?';
+  toolApprovalBadge.textContent = effRisk;
+  toolApprovalBadge.className = `sp-approval-badge ${riskClass}`;
+  toolApprovalSummary.textContent = String(summary || `Run ${name}`);
+  toolApprovalToolName.textContent = `Tool: ${name}`;
+
+  toolApprovalPreview.replaceChildren();
+  if (preview && typeof preview === 'object') {
+    toolApprovalPreview.hidden = false;
+    if (preview.origin) appendPreviewRow(toolApprovalPreview, 'Origin', `${preview.origin} (tab ${preview.tabId ?? '?'})`);
+    if (preview.element) {
+      appendPreviewRow(toolApprovalPreview, 'Target', `${preview.element.tag} [${preview.element.ref}] ${preview.element.label || ''}`);
+    }
+    if (preview.intendedValue !== undefined) appendPreviewRow(toolApprovalPreview, 'Value', preview.intendedValue);
+    if (Array.isArray(preview.fields)) {
+      for (const f of preview.fields) {
+        appendPreviewRow(toolApprovalPreview, f.label || f.ref, `${f.value} (${f.type})`);
+      }
+    }
+    if (preview.effect) appendPreviewRow(toolApprovalPreview, 'Effect', preview.effect);
+  } else {
+    toolApprovalPreview.hidden = true;
+  }
+
+  toolApprovalArgs.textContent = formatPreviewJson(args || {});
+  toolApprovalApprove.textContent = isDelete ? 'Delete' : 'Approve once';
+  toolApprovalApprove.className = `sp-btn ${isDelete ? 'sp-btn-danger' : 'sp-btn-primary'}`;
+  toolApprovalModal.hidden = false;
+  pendingApprovalContext = approvalContext || null;
+  // Safe default: ALWAYS focus Deny so accidental Enter never triggers mutations
+  toolApprovalDeny.focus();
+
+  return new Promise((resolve) => {
+    pendingApprovalResolve = resolve;
+  });
+}
+
+async function handleInspectAttachedTab() {
+  const target = getAttachedTab();
+  if (!target) {
+    showError('Attach an eligible tab first using "Attach tabs".');
+    return;
+  }
+  showError('');
+  inspectPageBtn.disabled = true;
+  try {
+    const out = await toolRegistry.invoke('page_inspect', { tabId: target.id });
+    if (!out.ok) {
+      latestInspectionTabId = target.id;
+      inspectionStatusLabel = out.error?.code === 'TAB_DETACHED' ? 'DETACHED' : 'STALE';
+      renderInspectionPanel();
+      showError(out.error?.message || 'Page inspection failed.');
+      return;
+    }
+    latestInspectionTabId = out.data.tabId;
+    inspectionStatusLabel = 'FRESH';
+    renderInspectionPanel();
+  } catch (err) {
+    showError(String(err?.message || 'Page inspection failed.'));
+  } finally {
+    inspectPageBtn.disabled = !selectedTabs.length;
+  }
+}
+
+function stopActiveRequests() {
+  chatCtrl.stop();
+  resolvePendingApproval(false);
+  resolveNavResume(false);
+  if (activeToolAbort) {
+    activeToolAbort.abort();
+    activeToolAbort = null;
+  }
+}
+
+function setRunning(running, label = 'Streaming…') {
+  sendBtn.disabled = running || !isAiConfigured(activeProvider());
+  stopBtn.hidden = !running;
+  composerMeta.textContent = running ? label : 'Local session only';
+}
+
+function syncEmptyState(hasConfigured) {
+  if (emptySetupCard) emptySetupCard.hidden = hasConfigured;
+  if (emptyReadyHint) emptyReadyHint.hidden = !hasConfigured;
+}
+
+function syncProviderUi() {
+  providerSelect.replaceChildren();
+  if (!providers.length) {
+    const opt = document.createElement('option');
+    opt.value = '';
+    opt.textContent = 'No providers configured';
+    providerSelect.append(opt);
+    providerSelect.disabled = true;
+    if (modelSelect) modelSelect.hidden = true;
+    modelBadge.textContent = '';
+    modelBadge.hidden = true;
+    statusEl.textContent = 'Configure a provider in Settings → AI';
+    sendBtn.disabled = true;
+    syncEmptyState(false);
+    return;
+  }
+
+  providerSelect.disabled = false;
+  for (const p of providers) {
+    const summary = toPublicProviderSummary(p);
+    const opt = document.createElement('option');
+    opt.value = summary.id;
+    opt.textContent = summary.label;
+    providerSelect.append(opt);
+  }
+  providerSelect.value = activeProviderId;
+  const cur = activeProvider();
+  const sum = toPublicProviderSummary(cur);
+  syncEmptyState(Boolean(sum?.configured));
+  modelBadge.textContent = sum?.model || '';
+  modelBadge.hidden = !sum?.model;
+  // Optional compact model quick-switcher when provider already lists known model(s)
+  const modelChoices = Array.isArray(cur?.models) && cur.models.length > 1 ? cur.models : null;
+  if (modelSelect) {
+    if (modelChoices) {
+      modelSelect.replaceChildren();
+      for (const m of modelChoices.slice(0, 30)) {
+        const opt = document.createElement('option');
+        opt.value = String(m);
+        opt.textContent = String(m);
+        modelSelect.append(opt);
+      }
+      modelSelect.value = cur.model || modelChoices[0];
+      modelSelect.hidden = false;
+      modelBadge.hidden = true;
+    } else {
+      modelSelect.hidden = true;
+    }
+  }
+  statusEl.textContent = sum?.configured
+    ? `${sum.label}${sum.model ? ` · ${sum.model}` : ''}`
+    : `${sum?.label || 'Provider'} needs setup`;
+  setRunning(isAnyRunning());
+}
+
+async function refreshProviders() {
+  const loaded = await loadAiProviders();
+  providers = loaded.providers;
+  activeProviderId = loaded.activeProviderId;
+  syncProviderUi();
+}
+
+function startNewConversation() {
+  stopActiveRequests();
+  conversationId = makeConvId();
+  messages = [];
+  agentPlanPanel.hidden = true;
+  showError('');
+  setRunning(false);
+  renderAllMessages();
+  promptInput.focus();
+}
+
+async function openTabPicker() {
+  tabPickerError.hidden = true;
+  tabPickerError.textContent = '';
+  tabPickerList.replaceChildren();
+  tabPickerModal.hidden = false;
+
+  const granted = await ensureOptionalTabsPermission({ request: true });
+  if (!granted) {
+    tabPickerApply.disabled = true;
+    tabPickerError.textContent = 'Optional "tabs" permission was not granted. No browser tabs were read.';
+    tabPickerError.hidden = false;
+    return;
+  }
+
+  try {
+    availableTabs = await listEligibleBrowserTabs();
+  } catch (err) {
+    tabPickerApply.disabled = true;
+    tabPickerError.textContent = String(err?.message || 'Could not list open tabs.');
+    tabPickerError.hidden = false;
+    return;
+  }
+
+  if (!availableTabs.length) {
+    tabPickerApply.disabled = true;
+    const empty = document.createElement('div');
+    empty.className = 'sp-picker-empty';
+    empty.textContent = 'No eligible http/https tabs found.';
+    tabPickerList.append(empty);
+    return;
+  }
+
+  tabPickerApply.disabled = false;
+  const currentIds = new Set(selectedTabs.map((t) => t.id));
+  for (const tab of availableTabs) {
+    const row = document.createElement('label');
+    row.className = 'sp-picker-item';
+    const cb = document.createElement('input');
+    cb.type = 'checkbox';
+    cb.value = String(tab.id);
+    cb.checked = currentIds.has(tab.id);
+    cb.addEventListener('change', () => {
+      const checkedCount = tabPickerList.querySelectorAll('input:checked').length;
+      if (checkedCount > MAX_SELECTED_TABS) {
+        cb.checked = false;
+        tabPickerError.textContent = `You can attach up to ${MAX_SELECTED_TABS} tabs at a time.`;
+        tabPickerError.hidden = false;
+      } else {
+        tabPickerError.hidden = true;
+      }
+    });
+    const meta = document.createElement('span');
+    meta.className = 'sp-picker-meta';
+    const t = document.createElement('span');
+    t.className = 'sp-picker-title';
+    t.textContent = tab.title || tab.origin;
+    const o = document.createElement('span');
+    o.className = 'sp-picker-origin';
+    o.textContent = tab.origin;
+    meta.append(t, o);
+    row.append(cb, meta);
+    tabPickerList.append(row);
+  }
+}
+
+async function applyTabPickerSelection() {
+  const checkedIds = [...tabPickerList.querySelectorAll('input:checked')]
+    .map((el) => Number(el.value))
+    .slice(0, MAX_SELECTED_TABS);
+
+  const prevById = new Map(selectedTabs.map((t) => [t.id, t]));
+  const availById = new Map(availableTabs.map((t) => [t.id, t]));
+  const next = [];
+  const failures = [];
+
+  for (const id of checkedIds) {
+    if (prevById.has(id)) {
+      next.push(prevById.get(id));
+      continue;
+    }
+    const meta = availById.get(id);
+    if (!meta) continue;
+    try {
+      const originAllowed = await ensureTabOriginPermission(meta.origin, { request: true });
+      if (!originAllowed) {
+        failures.push(`${meta.origin || 'tab'}: host permission denied (click Attach tabs to retry)`);
+        continue;
+      }
+      const snapshot = await extractTabSnapshot(id, { permsApi: globalThis.chrome?.permissions, origin: meta.origin });
+      next.push({ ...meta, snapshot });
+    } catch (err) {
+      failures.push(`${meta.origin || 'tab'}: ${redactTabErrorMessage(err?.message || 'unreadable')}`);
+    }
+  }
+
+  selectedTabs = next;
+  renderSharedTabs();
+  if (failures.length) {
+    showError(`Some tabs could not be read: ${failures.join('; ')}`);
+  }
+  tabPickerModal.hidden = true;
+  pickTabsBtn.focus();
+}
+
+async function getUserDockApps() {
+  try {
+    const got = await chrome?.storage?.local?.get?.('state');
+    const profiles = got?.state?.profiles;
+    if (!Array.isArray(profiles)) return [];
+    const activeId = got?.state?.activeProfile;
+    const active = profiles.find((p) => p?.id === activeId) || profiles[0];
+    const all = [
+      ...(Array.isArray(active?.apps) ? active.apps : []),
+      ...profiles.flatMap((p) => (p === active || !Array.isArray(p?.apps) ? [] : p.apps)),
+    ];
+    return all;
+  } catch {
+    return [];
+  }
+}
+
+async function handleSend() {
+  const text = promptInput.value.trim();
+  if (!text) return;
+
+  // Instant local fast-path for explicit single-intent "open <app/site>" commands (skips LLM latency!)
+  const apps = await getUserDockApps();
+  const quickOpen = resolveInstantOpenCommand(text, { apps });
+  if (quickOpen) {
+    showError('');
+    promptInput.value = '';
+    messages.push({ role: 'user', text });
+    if (quickOpen.blocked) {
+      messages.push({ role: 'assistant', text: quickOpen.reason, model: 'SmartTabs' });
+      renderAllMessages();
+      await persistActiveThread();
+      return;
+    }
+    const out = await toolRegistry.invoke('browser_open_url', { url: quickOpen.url, label: quickOpen.label });
+    if (out.ok) {
+      messages.push({ role: 'tool', event: { name: 'browser_open_url', status: 'done', summary: `Opened ${quickOpen.label}`, outcome: out } });
+      messages.push({ role: 'assistant', text: `Opened **${quickOpen.label}** (${quickOpen.url})`, model: 'SmartTabs' });
+    } else {
+      messages.push({ role: 'assistant', text: out.error?.message || `Could not open ${quickOpen.label}.`, model: 'SmartTabs' });
+    }
+    renderAllMessages();
+    await persistActiveThread();
+    return;
+  }
+
+  const prov = activeProvider();
+  if (!isAiConfigured(prov)) {
+    showError('Configure an AI provider in Settings → AI before sending.');
+    return;
+  }
+  showError('');
+  promptInput.value = '';
+
+  const myConvId = conversationId;
+  const priorChat = messages
+    .filter((m) => m.role === 'user' || m.role === 'assistant')
+    .concat([{ role: 'user', text }])
+    .slice(-12);
+
+  messages.push({ role: 'user', text });
+  const tabContext = buildSelectedTabsContext(selectedTabs.map((t) => t.snapshot));
+  const latestInsp = latestInspectionTabId !== null ? refStore.getInspection(latestInspectionTabId) : null;
+  const domContext = latestInsp && !latestInsp.stale ? formatPerceptionForModel(latestInsp) : '';
+  const combinedSystem = [SYSTEM_PROMPT, tabContext, domContext].filter(Boolean).join('\n\n');
+
+  if (toolsToggle.checked || agentModeToggle.checked) {
+    const ctrl = new AbortController();
+    activeToolAbort = ctrl;
+    renderAllMessages();
+    const isAgent = agentModeToggle.checked;
+    setRunning(true, isAgent ? 'Running agent plan…' : 'Running with tools…');
+
+    const pendingAssistant = { role: 'assistant', text: '', model: prov.model || prov.type, streaming: true };
+    messages.push(pendingAssistant);
+    renderAllMessages();
+
+    try {
+      const adapter = createProviderAdapter(prov);
+      let result;
+      if (isAgent) {
+        result = await runAgentTask({
+          registry: toolRegistry,
+          adapter,
+          messages: priorChat,
+          systemPrompt: combinedSystem,
+          model: prov.model,
+          signal: ctrl.signal,
+          requestApproval: (req) => requestToolApproval(req),
+          confirmNavigationResume: (info) => askNavigationResume(info),
+          onEvent: (evt) => {
+            if (myConvId !== conversationId) return;
+            renderPlanPanel(evt.state, evt.plan);
+            if (evt.type === 'step_completed' || evt.type === 'step_recovered' || evt.type === 'approval_required') {
+              const cardEvt = evt.type === 'approval_required'
+                ? { name: evt.name, status: 'awaiting_approval', summary: evt.summary, args: evt.args }
+                : evt.type === 'step_recovered'
+                  ? { name: evt.tool, status: 'recovered', summary: evt.message }
+                  : { name: evt.tool, status: evt.outcome?.ok ? 'done' : 'error', summary: evt.outcome?.summary, outcome: evt.outcome };
+              const idx = messages.indexOf(pendingAssistant);
+              const entry = { role: 'tool', event: cardEvt };
+              if (idx >= 0) messages.splice(idx, 0, entry);
+              else messages.push(entry);
+              renderAllMessages();
+            }
+          },
+        });
+      } else {
+        result = await runBoundedToolTurn({
+          registry: toolRegistry,
+          adapter,
+          messages: priorChat,
+          systemPrompt: combinedSystem,
+          model: prov.model,
+          signal: ctrl.signal,
+          requestApproval: (req) => requestToolApproval(req),
+          onToolEvent: (evt) => {
+            if (myConvId !== conversationId) return;
+            const idx = messages.indexOf(pendingAssistant);
+            const entry = { role: 'tool', event: evt };
+            if (idx >= 0) messages.splice(idx, 0, entry);
+            else messages.push(entry);
+            renderAllMessages();
+          },
+        });
+      }
+      if (myConvId !== conversationId) return;
+      pendingAssistant.streaming = false;
+      pendingAssistant.text = result.text || '';
+      renderAllMessages();
+      await persistActiveThread();
+    } catch (err) {
+      if (myConvId !== conversationId) return;
+      pendingAssistant.streaming = false;
+      if (err?.code === 'CANCELLED' || err?.name === 'AbortError') {
+        const idx = messages.indexOf(pendingAssistant);
+        if (idx >= 0 && !pendingAssistant.text) messages.splice(idx, 1);
+        renderAllMessages();
+      } else {
+        const idx = messages.indexOf(pendingAssistant);
+        if (idx >= 0 && !pendingAssistant.text) messages.splice(idx, 1);
+        renderAllMessages();
+        showError(err?.message || 'AI request failed.');
+      }
+    } finally {
+      if (activeToolAbort === ctrl) activeToolAbort = null;
+      setRunning(isAnyRunning());
+    }
+    return;
+  }
+
+  const assistantMsg = { role: 'assistant', text: '', model: prov.model || prov.type, streaming: true };
+  messages.push(assistantMsg);
+  renderAllMessages();
+  const lastArt = messagesEl.lastElementChild;
+  const lastBody = lastArt?.querySelector('div');
+  setRunning(true);
+
+  try {
+    await chatCtrl.send({
+      providerConfig: prov,
+      messages: priorChat,
+      systemPrompt: combinedSystem,
+      model: prov.model,
+      stream: true,
+      conversationId: myConvId,
+      getActiveConversationId: () => conversationId,
+      onChunk: (_delta, fullText) => {
+        assistantMsg.text = fullText;
+        if (lastBody) renderSafeContent(lastBody, fullText);
+        messagesEl.scrollTop = messagesEl.scrollHeight;
+      },
+      onComplete: (res) => {
+        assistantMsg.streaming = false;
+        assistantMsg.text = res.text;
+        lastArt?.classList.remove('is-streaming');
+        renderAllMessages();
+        persistActiveThread();
+      },
+      onError: (err) => {
+        assistantMsg.streaming = false;
+        lastArt?.classList.remove('is-streaming');
+        if (err?.code === 'CANCELLED') {
+          if (!assistantMsg.text) messages.pop();
+          renderAllMessages();
+          return;
+        }
+        if (!assistantMsg.text) {
+          messages.pop();
+          renderAllMessages();
+        }
+        showError(err?.message || 'AI request failed.');
+      },
+    });
+  } catch {
+    // Error already surfaced via onError
+  } finally {
+    setRunning(isAnyRunning());
+  }
+}
+
+providerSelect.addEventListener('change', async () => {
+  const id = providerSelect.value;
+  if (!id) return;
+  activeProviderId = id;
+  await setActiveAiProvider(id);
+  syncProviderUi();
+});
+modelSelect?.addEventListener('change', async () => {
+  const cur = activeProvider();
+  const nextModel = modelSelect.value;
+  if (!cur || !nextModel) return;
+  await upsertAiProvider({ ...cur, model: nextModel }, { setActive: true });
+  await refreshProviders();
+});
+
+pickTabsBtn.addEventListener('click', openTabPicker);
+inspectPageBtn.addEventListener('click', handleInspectAttachedTab);
+refreshInspectBtn.addEventListener('click', handleInspectAttachedTab);
+toggleElementsBtn.addEventListener('click', () => {
+  const show = inspectElementsList.hidden;
+  inspectElementsList.hidden = !show;
+  toggleElementsBtn.textContent = show ? 'Hide elements' : 'Show elements';
+  toggleElementsBtn.setAttribute('aria-expanded', String(show));
+});
+clearTabsBtn.addEventListener('click', () => {
+  selectedTabs = [];
+  refStore.clear();
+  approvalStore.clear();
+  latestInspectionTabId = null;
+  renderSharedTabs();
+});
+
+// Invalidate ephemeral references immediately when an attached tab navigates or closes
+chrome?.tabs?.onUpdated?.addListener?.((tabId, changeInfo) => {
+  if (!selectedTabs.length) return;
+  const hit = selectedTabs.find((t) => t.id === tabId);
+  if (!hit) return;
+  if (changeInfo.url || changeInfo.status === 'loading') {
+    refStore.invalidateOnNavigation(tabId, changeInfo.url);
+    if (latestInspectionTabId === tabId) {
+      inspectionStatusLabel = 'STALE';
+      renderInspectionPanel();
+    }
+  }
+});
+chrome?.tabs?.onRemoved?.addListener?.((tabId) => {
+  if (!selectedTabs.length) return;
+  const had = selectedTabs.some((t) => t.id === tabId);
+  if (!had) return;
+  selectedTabs = selectedTabs.filter((t) => t.id !== tabId);
+  refStore.invalidateTab(tabId);
+  if (latestInspectionTabId === tabId) {
+    inspectionStatusLabel = 'DETACHED';
+    renderInspectionPanel();
+    latestInspectionTabId = null;
+  }
+  renderSharedTabs();
+});
+tabPickerCancel.addEventListener('click', () => {
+  tabPickerModal.hidden = true;
+  pickTabsBtn.focus();
+});
+tabPickerApply.addEventListener('click', applyTabPickerSelection);
+
+toolApprovalDeny.addEventListener('click', () => resolvePendingApproval(false));
+toolApprovalApprove.addEventListener('click', () => resolvePendingApproval(true));
+
+sendBtn.addEventListener('click', handleSend);
+stopBtn.addEventListener('click', () => {
+  stopActiveRequests();
+  setRunning(false);
+});
+newChatBtn.addEventListener('click', startNewConversation);
+clearChatBtn.addEventListener('click', () => {
+  if (!messages.length) return;
+  confirmModal.hidden = false;
+  confirmCancel.focus();
+});
+confirmCancel.addEventListener('click', () => {
+  confirmModal.hidden = true;
+  clearChatBtn.focus();
+});
+confirmOk.addEventListener('click', () => {
+  confirmModal.hidden = true;
+  startNewConversation();
+});
+
+// Close any open modal cleanly on Escape regardless of where focus sits
+document.addEventListener('keydown', (e) => {
+  if (e.key !== 'Escape') return;
+  if (!toolApprovalModal.hidden) {
+    resolvePendingApproval(false);
+  } else if (!navResumeModal.hidden) {
+    resolveNavResume(false);
+  } else if (!tabPickerModal.hidden) {
+    tabPickerModal.hidden = true;
+    pickTabsBtn.focus();
+  } else if (!confirmModal.hidden) {
+    confirmModal.hidden = true;
+    clearChatBtn.focus();
+  }
+});
+async function openAiSettings() {
+  const baseUrl = chrome?.runtime?.getURL?.('newtab.html') || 'newtab.html';
+  const targetUrl = `${baseUrl}#settings-ai`;
+  try {
+    if (chrome?.tabs?.query && chrome?.tabs?.update) {
+      const existing = await chrome.tabs.query({ url: `${baseUrl}*` });
+      if (existing && existing.length > 0 && typeof existing[0].id === 'number') {
+        await chrome.tabs.update(existing[0].id, { url: targetUrl, active: true });
+        if (typeof existing[0].windowId === 'number' && chrome?.windows?.update) {
+          await chrome.windows.update(existing[0].windowId, { focused: true });
+        }
+        return;
+      }
+    }
+  } catch { /* fall through to creating a new tab */ }
+  chrome?.tabs?.create ? chrome.tabs.create({ url: targetUrl }) : window.open(targetUrl, '_blank', 'noopener,noreferrer');
+}
+
+settingsBtn.addEventListener('click', openAiSettings);
+emptySettingsBtn?.addEventListener('click', openAiSettings);
+
+let lastThemeSettings = { theme: 'dark', accentColor: '#6366f1' };
+async function syncThemeFromStorage() {
+  try {
+    const got = await chrome?.storage?.local?.get?.('state');
+    const st = got?.state?.settings;
+    if (st && typeof st === 'object') {
+      lastThemeSettings = { theme: st.theme || 'dark', accentColor: st.accentColor || '#6366f1' };
+    }
+  } catch { /* keep default dark */ }
+  applyTheme(lastThemeSettings);
+}
+watchSystemTheme(() => lastThemeSettings);
+
+promptInput.addEventListener('keydown', (e) => {
+  if (e.key === 'Enter' && !e.shiftKey) {
+    e.preventDefault();
+    handleSend();
+  }
+});
+
+// React live when user updates providers or theme from Settings in another tab
+chrome?.storage?.onChanged?.addListener?.((changes, area) => {
+  if (area !== 'local') return;
+  if (changes[AI_PROVIDERS_KEY] || changes[AI_ACTIVE_PROVIDER_KEY]) {
+    refreshProviders();
+  }
+  if (changes.state) {
+    syncThemeFromStorage();
+  }
+});
+
+syncThemeFromStorage();
+renderSharedTabs();
+refreshProviders();
+loadAiThreads().then((t) => { threads = t; renderThreadsList(); }).catch(() => {});
+
+// Consume any pending prompt forwarded from New Tab /ai command (memory-only storage.session)
+async function consumePendingPrompt() {
+  try {
+    const sess = chrome?.storage?.session;
+    if (!sess) return;
+    const got = await sess.get('ai:pendingPrompt');
+    const pending = got?.['ai:pendingPrompt'];
+    if (!pending || typeof pending.prompt !== 'string' || !pending.prompt.trim()) return;
+    await sess.remove('ai:pendingPrompt');
+    promptInput.value = pending.prompt.trim();
+    promptInput.focus();
+    if (pending.autoSend && isAiConfigured(activeProvider()) && !isAnyRunning()) {
+      await handleSend();
+    }
+  } catch { /* ignore */ }
+}
+consumePendingPrompt();
+chrome?.storage?.onChanged?.addListener?.((changes, area) => {
+  if (area === 'session' && changes['ai:pendingPrompt']?.newValue) {
+    consumePendingPrompt();
+  }
+});
+
+threadsBtn.addEventListener('click', async () => {
+  const show = threadsPanel.hidden;
+  if (show) {
+    threads = await loadAiThreads().catch(() => []);
+    renderThreadsList();
+  }
+  threadsPanel.hidden = !show;
+  threadsBtn.setAttribute('aria-expanded', String(show));
+});
+threadsCloseBtn.addEventListener('click', () => {
+  threadsPanel.hidden = true;
+  threadsBtn.setAttribute('aria-expanded', 'false');
+});
+navResumeStop.addEventListener('click', () => resolveNavResume(false));
+navResumeContinue.addEventListener('click', () => resolveNavResume(true));
+
+quickChips?.addEventListener('click', (e) => {
+  const btn = e.target.closest?.('.sp-chip');
+  if (!btn || btn.disabled) return;
+  const kind = btn.dataset.quick;
+  const map = {
+    summarize: 'Summarize the attached page concisely with key bullet points.',
+    tasks: 'Extract actionable tasks from this page and suggest To-do items (ask before creating).',
+    compare: 'Compare the explicitly attached tabs side by side.',
+    inspect: 'Inspect the interactive elements on the attached tab and list safe actions.',
+    myday: 'Summarize my open To-do tasks and upcoming Calendar entries for today.',
+  };
+  if (kind === 'inspect' && selectedTabs.length) {
+    handleInspectAttachedTab();
+    return;
+  }
+  promptInput.value = map[kind] || '';
+  if (kind !== 'summarize') toolsToggle.checked = true;
+  promptInput.focus();
+});

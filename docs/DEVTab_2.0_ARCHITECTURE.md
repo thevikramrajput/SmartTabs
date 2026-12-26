@@ -83,6 +83,7 @@ flowchart TB
 - Add `watchYouTube: true` toggle in `Settings → Keep watching` alongside Prime Video, Netflix, and JioHotstar.
 
 ### 3.4 Advanced Spotify Widget (New `spotify` Widget — 16th Type)
+> **SUPERSEDED:** Direct extension-side PKCE OAuth and `spotify:auth` storage below are superseded by the hosted Vercel + Supabase architecture in [PHASE4_SPOTIFY_IMPLEMENTATION_PLAN.md](./PHASE4_SPOTIFY_IMPLEMENTATION_PLAN.md). Non-OAuth facts (Web Playback SDK exclusion, Spotify Connect model, tier limits) remain valid.
 - **Honest 2025–2026 Spotify policy & MV3 reality:**
   - Spotify **deprecated Implicit Grant**; requires **Authorization Code Flow with PKCE** (`chrome.identity.launchWebAuthFlow` + HTTPS redirect URI — **no client secret required**).
   - Under Spotify's restructured **Personal Tier** (formerly Development Mode): developer app owner **must hold Spotify Premium**, max **5 authorized test users**, and playback endpoints require an **active Spotify Premium account + active Connect device**.

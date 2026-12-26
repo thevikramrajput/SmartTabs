@@ -6,7 +6,7 @@ import * as store from './store.js';
 import { note } from './quiet-errors.js';
 
 export const REPO = ''; // Configure with '<owner>/<repo>' when DevTab publishes public releases.
-export const RELEASE_ZIP = 'DevTab.zip';
+export const RELEASE_ZIP = 'SmartTabs.zip';
 export const UPDATES_CONFIGURED = Boolean(REPO);
 const API = UPDATES_CONFIGURED ? `https://api.github.com/repos/${REPO}/releases/latest` : '';
 const PAGES = UPDATES_CONFIGURED ? `https://github.com/${REPO}/releases` : '';
@@ -31,7 +31,7 @@ function clean(rel) {
   if (!UPDATES_CONFIGURED || !rel || typeof rel !== 'object' || !VERSION.test(String(rel.version || ''))) return null;
   return {
     version: String(rel.version),
-    title: String(rel.title || `DevTab ${rel.version}`).slice(0, 80),
+    title: String(rel.title || `SmartTabs ${rel.version}`).slice(0, 80),
     notes: isReleasePage(rel.notes) ? rel.notes : PAGES,
     download: isReleaseZip(rel.download) ? rel.download : (isReleasePage(rel.download) ? rel.download : PAGES),
   };
@@ -58,7 +58,7 @@ export function compareVersions(a, b) {
 }
 
 async function latestRelease() {
-  if (!UPDATES_CONFIGURED) throw new Error('Updates are not configured for DevTab yet.');
+  if (!UPDATES_CONFIGURED) throw new Error('Updates are not configured for SmartTabs yet.');
   const ctrl = new AbortController();
   const t = setTimeout(() => ctrl.abort(), 10000);
   try {

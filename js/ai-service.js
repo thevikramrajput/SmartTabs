@@ -1,97 +1,314 @@
-// Provider-independent AI service layer for DevTab Phase 6.
-// - Disabled by default (opt-in via Settings -> AI).
-// - Zero hardcoded API keys, zero fake responses, zero telemetry.
-// - Credentials stored locally under 'ai:config' (excluded from exportBackup()).
-//   NOTE: chrome.storage.local is NOT encrypted secret storage; see docs/AI_PRIVACY_AND_SECURITY.md.
+// Provider-independent AI service layer for SmartTabs (Phase 4.5B).
+// - Disabled by default (opt-in via Settings -> AI or Side Panel).
+// - Delegates provider logic to modular adapters under js/ai/.
+// - Zero hardcoded API keys, zero fake responses, zero telemetry, zero background LLM calls.
+// - Credentials stored locally in chrome.storage.local ('ai:providers' / legacy 'ai:config'),
+//   strictly excluded from exportBackup(). NOTE: chrome.storage.local is NOT encrypted against
+//   someone with access to the browser profile.
+// - Spotify is permanently isolated from SmartTabs AI.
 import * as store from './store.js';
+import { PROVIDER_PRESETS, createProviderAdapter } from './ai/provider-registry.js';
+import { decryptApiKey, encryptApiKey, isEncryptedKeyEnvelope } from './ai/key-vault.js';
+import {
+  AiError,
+  DEFAULT_AI_TIMEOUT_MS,
+  sanitizeCustomHeaders,
+  validateAiEndpoint as coreValidateAiEndpoint,
+} from './ai/provider-utils.js';
 
 export const AI_CONFIG_KEY = 'ai:config';
+export const AI_PROVIDERS_KEY = 'ai:providers';
+export const AI_ACTIVE_PROVIDER_KEY = 'ai:activeProviderId';
 export const AI_HISTORY_KEY = 'ai:history';
-export const AI_TIMEOUT_MS = 25000;
+export const AI_THREADS_KEY = 'ai:threads';
+export const AI_MAX_THREADS = 20;
+export const AI_TIMEOUT_MS = DEFAULT_AI_TIMEOUT_MS;
 export const AI_MAX_HISTORY = 40;
 
-export const AI_PROVIDERS = {
-  openai: {
-    id: 'openai',
-    label: 'OpenAI-compatible',
-    defaultModel: 'gpt-4o-mini',
-    defaultEndpoint: 'https://api.openai.com/v1/chat/completions',
-    needsKey: true,
-    docsUrl: 'https://platform.openai.com/api-keys',
-  },
-  gemini: {
-    id: 'gemini',
-    label: 'Google Gemini',
-    defaultModel: 'gemini-2.0-flash',
-    defaultEndpoint: 'https://generativelanguage.googleapis.com/v1beta',
-    needsKey: true,
-    docsUrl: 'https://aistudio.google.com/apikey',
-  },
-  custom: {
-    id: 'custom',
-    label: 'Custom HTTPS / Local',
-    defaultModel: 'local-model',
-    defaultEndpoint: '',
-    needsKey: false,
-    docsUrl: '',
-  },
-};
+// Kept verbatim for backward compatibility with Phase 4.5B tests.
+export const AI_PLAINTEXT_KEY_WARNING =
+  'API keys are stored locally in Chrome extension storage. They are not encrypted against someone with access to your browser profile. Do not configure API keys on shared or untrusted devices.';
 
-export function validateAiEndpoint(raw) {
-  const s = String(raw || '').trim();
-  if (!s) return { ok: false, reason: 'Endpoint URL is required.' };
-  let u;
-  try { u = new URL(s); } catch { return { ok: false, reason: 'Enter a valid URL.' }; }
-  const isLoopback = u.hostname === 'localhost' || u.hostname === '127.0.0.1' || u.hostname === '[::1]';
-  if (u.protocol === 'https:') return { ok: true, url: u.href };
-  if (u.protocol === 'http:' && isLoopback) return { ok: true, url: u.href };
-  return { ok: false, reason: 'Endpoint must use https:// (or http://localhost for local models).' };
+// Honest Phase 4.5E encrypted-at-rest storage notice shown in Settings -> AI.
+export const AI_KEY_STORAGE_NOTICE =
+  'API keys are encrypted at rest with a device-bound Web Crypto key in IndexedDB and excluded from backups; they are decrypted in memory only when sending requests to your chosen provider.';
+
+export const AI_PROVIDERS = PROVIDER_PRESETS;
+export const validateAiEndpoint = coreValidateAiEndpoint;
+export { AiError, sanitizeCustomHeaders, createProviderAdapter };
+
+export function makeProviderId() {
+  return `prov_${Math.random().toString(36).slice(2, 10)}`;
 }
 
-export function normalizeAiConfig(raw = {}) {
-  const provider = Object.hasOwn(AI_PROVIDERS, raw?.provider) ? raw.provider : 'openai';
-  const spec = AI_PROVIDERS[provider];
-  const model = String(raw?.model || spec.defaultModel).trim().slice(0, 80) || spec.defaultModel;
-  const endpointRaw = provider === 'custom' ? String(raw?.endpoint || '').trim() : spec.defaultEndpoint;
-  const apiKey = typeof raw?.apiKey === 'string' ? raw.apiKey.trim().slice(0, 300) : '';
+export function normalizeProviderProfile(raw = {}) {
+  const rawType = String(raw?.type || raw?.provider || 'openai');
+  const type = Object.hasOwn(PROVIDER_PRESETS, rawType) ? rawType : 'openai';
+  const preset = PROVIDER_PRESETS[type];
+  const id = String(raw?.id || makeProviderId()).replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 40) || makeProviderId();
+  const label = String(raw?.label || preset.label).trim().slice(0, 60) || preset.label;
+  const model = String(raw?.model ?? preset.defaultModel).trim().slice(0, 120);
+  const endpoint = String(raw?.endpoint || preset.defaultEndpoint).trim().slice(0, 300);
+  const apiKey = typeof raw?.apiKey === 'string' ? raw.apiKey.trim().slice(0, 400) : '';
+  const allowLocalNetwork = Boolean(raw?.allowLocalNetwork);
+  const customHeaders = sanitizeCustomHeaders(raw?.customHeaders || {});
+  const timeoutMs = Number.isFinite(raw?.timeoutMs) && raw.timeoutMs >= 2000 ? Math.min(120_000, Math.round(raw.timeoutMs)) : DEFAULT_AI_TIMEOUT_MS;
   return {
-    provider,
+    id,
+    type,
+    provider: type, // legacy alias
+    label,
     model,
-    endpoint: endpointRaw,
+    endpoint,
     apiKey,
+    allowLocalNetwork,
+    customHeaders,
+    timeoutMs,
     usageTokens: Number.isFinite(raw?.usageTokens) ? Math.max(0, Math.floor(raw.usageTokens)) : 0,
     usageRequests: Number.isFinite(raw?.usageRequests) ? Math.max(0, Math.floor(raw.usageRequests)) : 0,
   };
 }
 
+/**
+ * Legacy compatibility helper for single-profile callers.
+ */
+export function normalizeAiConfig(raw = {}) {
+  return normalizeProviderProfile({ id: raw?.id || 'default', ...raw });
+}
+
 export function isAiConfigured(cfg) {
-  const c = normalizeAiConfig(cfg);
-  const spec = AI_PROVIDERS[c.provider];
-  if (c.provider === 'custom') return validateAiEndpoint(c.endpoint).ok;
-  return !spec.needsKey || c.apiKey.length >= 8;
+  if (!cfg) return false;
+  const c = normalizeProviderProfile(cfg);
+  const preset = PROVIDER_PRESETS[c.type];
+  const ep = validateAiEndpoint(c.endpoint, { allowLocalNetwork: c.allowLocalNetwork });
+  if (!ep.ok) return false;
+  if (preset.needsKey && c.apiKey.length < 8) return false;
+  return true;
 }
 
-export async function loadAiConfig() {
-  const got = await store.get(AI_CONFIG_KEY);
-  return normalizeAiConfig(got[AI_CONFIG_KEY] || {});
+/**
+ * Return a credential-free summary safe for UI status badges or runtime messaging.
+ */
+export function toPublicProviderSummary(cfg) {
+  if (!cfg) return null;
+  const c = normalizeProviderProfile(cfg);
+  const hasEncrypted = isEncryptedKeyEnvelope(cfg?.encryptedApiKey);
+  return {
+    id: c.id,
+    type: c.type,
+    label: c.label,
+    model: c.model,
+    endpoint: c.endpoint,
+    hasApiKey: c.apiKey.length > 0 || hasEncrypted,
+    encryptedAtRest: hasEncrypted || c.apiKey.length > 0,
+    configured: isAiConfigured(c) || (hasEncrypted && validateAiEndpoint(c.endpoint, { allowLocalNetwork: c.allowLocalNetwork }).ok),
+    local: Boolean(PROVIDER_PRESETS[c.type]?.local),
+  };
 }
 
-export async function saveAiConfig(cfg) {
-  const norm = normalizeAiConfig(cfg);
-  await store.set({ [AI_CONFIG_KEY]: norm });
+/**
+ * Strip plaintext apiKey and store encryptedApiKey envelope ONLY in chrome.storage.local.
+ */
+async function serializeProviderForStorage(raw, vaultDeps = {}) {
+  const norm = normalizeProviderProfile(raw);
+  const out = { ...norm };
+  const plain = out.apiKey;
+  delete out.apiKey;
+  if (plain) {
+    out.encryptedApiKey = await encryptApiKey(plain, out.id, vaultDeps);
+  } else if (isEncryptedKeyEnvelope(raw?.encryptedApiKey)) {
+    out.encryptedApiKey = raw.encryptedApiKey;
+  } else {
+    delete out.encryptedApiKey;
+  }
+  return out;
+}
+
+/**
+ * Hydrate a stored provider record strictly in memory (migrating plaintext if found).
+ */
+async function hydrateProviderFromStorage(raw, vaultDeps = {}) {
+  const norm = normalizeProviderProfile(raw);
+  let migrated = false;
+  if (isEncryptedKeyEnvelope(raw?.encryptedApiKey)) {
+    try {
+      norm.apiKey = await decryptApiKey(raw.encryptedApiKey, norm.id, vaultDeps);
+    } catch {
+      norm.apiKey = '';
+      norm.keyDecryptError = true;
+    }
+    norm.encryptedApiKey = raw.encryptedApiKey;
+  } else if (norm.apiKey) {
+    migrated = true;
+  }
+  return { profile: norm, migrated };
+}
+
+/** Load all configured provider profiles (auto-migrating legacy ai:config & plaintext keys to AES-GCM). */
+export async function loadAiProviders(st = store, vaultDeps = {}) {
+  const gotList = await st.get(AI_PROVIDERS_KEY);
+  const gotActive = await st.get(AI_ACTIVE_PROVIDER_KEY);
+  let rawList = Array.isArray(gotList?.[AI_PROVIDERS_KEY]) ? gotList[AI_PROVIDERS_KEY] : [];
+  let activeId = typeof gotActive?.[AI_ACTIVE_PROVIDER_KEY] === 'string' ? gotActive[AI_ACTIVE_PROVIDER_KEY] : '';
+  let needsSave = false;
+
+  if (!rawList.length) {
+    const legacy = await st.get(AI_CONFIG_KEY);
+    if (legacy?.[AI_CONFIG_KEY]) {
+      rawList = [{ id: 'default', ...legacy[AI_CONFIG_KEY] }];
+      activeId = 'default';
+      needsSave = true;
+    }
+  }
+
+  const hydrated = [];
+  for (const r of rawList) {
+    const { profile, migrated } = await hydrateProviderFromStorage(r, vaultDeps);
+    if (migrated || (typeof r?.apiKey === 'string' && r.apiKey.length > 0)) needsSave = true;
+    hydrated.push(profile);
+  }
+
+  if (activeId && !hydrated.some((p) => p.id === activeId)) {
+    activeId = hydrated[0]?.id || '';
+  }
+
+  if (needsSave && hydrated.length) {
+    const stored = [];
+    for (const p of hydrated) stored.push(await serializeProviderForStorage(p, vaultDeps));
+    const nextActive = activeId || hydrated[0]?.id || '';
+    await st.set({ [AI_PROVIDERS_KEY]: stored, [AI_ACTIVE_PROVIDER_KEY]: nextActive });
+    const activeStored = stored.find((p) => p.id === nextActive) || null;
+    if (activeStored) await st.set({ [AI_CONFIG_KEY]: activeStored });
+  }
+
+  return { providers: hydrated, activeProviderId: activeId || hydrated[0]?.id || '' };
+}
+
+export async function saveAiProviders(providers, activeProviderId = '', st = store, vaultDeps = {}) {
+  const clean = (Array.isArray(providers) ? providers : []).map(normalizeProviderProfile).slice(0, 20);
+  const stored = [];
+  for (const p of clean) stored.push(await serializeProviderForStorage(p, vaultDeps));
+  const nextActive = clean.some((p) => p.id === activeProviderId) ? activeProviderId : (clean[0]?.id || '');
+  await st.set({ [AI_PROVIDERS_KEY]: stored, [AI_ACTIVE_PROVIDER_KEY]: nextActive });
+  const activeStored = stored.find((p) => p.id === nextActive) || null;
+  if (activeStored) await st.set({ [AI_CONFIG_KEY]: activeStored });
+  else await st.remove(AI_CONFIG_KEY);
+  return { providers: clean, activeProviderId: nextActive };
+}
+
+export async function upsertAiProvider(profile, { setActive = false } = {}, st = store, vaultDeps = {}) {
+  const { providers, activeProviderId } = await loadAiProviders(st, vaultDeps);
+  const norm = normalizeProviderProfile(profile);
+  const idx = providers.findIndex((p) => p.id === norm.id);
+  if (idx >= 0) providers[idx] = norm;
+  else providers.push(norm);
+  const nextActive = setActive || !activeProviderId ? norm.id : activeProviderId;
+  return saveAiProviders(providers, nextActive, st, vaultDeps);
+}
+
+export async function deleteAiProvider(providerId, st = store, vaultDeps = {}) {
+  const { providers, activeProviderId } = await loadAiProviders(st, vaultDeps);
+  const next = providers.filter((p) => p.id !== providerId);
+  const nextActive = activeProviderId === providerId ? (next[0]?.id || '') : activeProviderId;
+  return saveAiProviders(next, nextActive, st, vaultDeps);
+}
+
+export async function setActiveAiProvider(providerId, st = store, vaultDeps = {}) {
+  const { providers } = await loadAiProviders(st, vaultDeps);
+  if (!providers.some((p) => p.id === providerId)) return null;
+  await st.set({ [AI_ACTIVE_PROVIDER_KEY]: providerId });
+  const active = providers.find((p) => p.id === providerId) || null;
+  if (active) await st.set({ [AI_CONFIG_KEY]: await serializeProviderForStorage(active, vaultDeps) });
+  return active;
+}
+
+export async function loadAiThreads(st = store) {
+  const got = await st.get(AI_THREADS_KEY);
+  const arr = Array.isArray(got?.[AI_THREADS_KEY]) ? got[AI_THREADS_KEY] : [];
+  return arr
+    .filter((t) => t && typeof t.id === 'string')
+    .slice(0, AI_MAX_THREADS)
+    .map((t) => ({
+      id: t.id.slice(0, 60),
+      title: String(t.title || 'New chat').slice(0, 80),
+      updatedAt: Number.isFinite(t.updatedAt) ? t.updatedAt : Date.now(),
+      messages: (Array.isArray(t.messages) ? t.messages : [])
+        .filter((m) => m && (m.role === 'user' || m.role === 'assistant'))
+        .slice(-AI_MAX_HISTORY)
+        .map((m) => ({
+          role: m.role === 'assistant' ? 'assistant' : 'user',
+          text: String(m.text || '').slice(0, 8000),
+          ...(m.model ? { model: String(m.model).slice(0, 80) } : {}),
+        })),
+    }));
+}
+
+export async function saveAiThreads(threads, st = store) {
+  const clean = (Array.isArray(threads) ? threads : []).slice(0, AI_MAX_THREADS).map((t) => ({
+    id: String(t.id || '').slice(0, 60),
+    title: String(t.title || 'New chat').slice(0, 80),
+    updatedAt: Number.isFinite(t.updatedAt) ? t.updatedAt : Date.now(),
+    messages: (Array.isArray(t.messages) ? t.messages : [])
+      .filter((m) => m && (m.role === 'user' || m.role === 'assistant'))
+      .slice(-AI_MAX_HISTORY)
+      .map((m) => ({
+        role: m.role === 'assistant' ? 'assistant' : 'user',
+        text: String(m.text || '').slice(0, 8000),
+        ...(m.model ? { model: String(m.model).slice(0, 80) } : {}),
+      })),
+  }));
+  await st.set({ [AI_THREADS_KEY]: clean });
+  return clean;
+}
+
+export async function saveAiThread(thread, st = store) {
+  if (!thread || typeof thread.id !== 'string' || !thread.id.trim()) return loadAiThreads(st);
+  const existing = await loadAiThreads(st);
+  const firstUser = (Array.isArray(thread.messages) ? thread.messages : []).find((m) => m?.role === 'user' && m?.text);
+  const derivedTitle = String(thread.title || firstUser?.text || 'New chat').replace(/\s+/g, ' ').trim().slice(0, 80) || 'New chat';
+  const entry = {
+    id: thread.id.trim().slice(0, 60),
+    title: derivedTitle,
+    updatedAt: Number.isFinite(thread.updatedAt) ? thread.updatedAt : Date.now(),
+    messages: Array.isArray(thread.messages) ? thread.messages : [],
+  };
+  const rest = existing.filter((t) => t.id !== entry.id);
+  return saveAiThreads([entry, ...rest], st);
+}
+
+export async function deleteAiThread(threadId, st = store) {
+  const list = await loadAiThreads(st);
+  return saveAiThreads(list.filter((t) => t.id !== threadId), st);
+}
+
+export async function getActiveAiProvider(st = store) {
+  const { providers, activeProviderId } = await loadAiProviders(st);
+  return providers.find((p) => p.id === activeProviderId) || null;
+}
+
+export async function loadAiConfig(st = store) {
+  const active = await getActiveAiProvider(st);
+  return active || normalizeAiConfig({});
+}
+
+export async function saveAiConfig(cfg, st = store) {
+  const norm = normalizeProviderProfile({ id: cfg?.id || 'default', ...cfg });
+  await upsertAiProvider(norm, { setActive: true }, st);
   return norm;
 }
 
-export async function clearAiConfig() {
-  await store.remove(AI_CONFIG_KEY);
+export async function clearAiConfig(st = store) {
+  await st.remove(AI_CONFIG_KEY);
+  await st.remove(AI_PROVIDERS_KEY);
+  await st.remove(AI_ACTIVE_PROVIDER_KEY);
 }
 
-export async function loadAiHistory() {
-  const got = await store.get(AI_HISTORY_KEY);
-  return Array.isArray(got[AI_HISTORY_KEY]) ? got[AI_HISTORY_KEY].slice(-AI_MAX_HISTORY) : [];
+export async function loadAiHistory(st = store) {
+  const got = await st.get(AI_HISTORY_KEY);
+  return Array.isArray(got?.[AI_HISTORY_KEY]) ? got[AI_HISTORY_KEY].slice(-AI_MAX_HISTORY) : [];
 }
 
-export async function saveAiHistory(items) {
+export async function saveAiHistory(items, st = store) {
   const safe = (Array.isArray(items) ? items : [])
     .slice(-AI_MAX_HISTORY)
     .map((m) => ({
@@ -99,129 +316,49 @@ export async function saveAiHistory(items) {
       text: String(m?.text || '').slice(0, 8000),
       at: Number.isFinite(m?.at) ? m.at : Date.now(),
     }));
-  await store.set({ [AI_HISTORY_KEY]: safe });
+  await st.set({ [AI_HISTORY_KEY]: safe });
   return safe;
 }
 
-export async function clearAiHistory() {
-  await store.remove(AI_HISTORY_KEY);
+export async function clearAiHistory(st = store) {
+  await st.remove(AI_HISTORY_KEY);
 }
 
-const SYSTEM_PROMPT = [
-  'You are DevTab Assistant, a concise developer and productivity helper inside a browser new-tab page.',
-  'Never claim to have modified files, tasks, notes, or repositories directly.',
+export const SYSTEM_PROMPT = [
+  'You are SmartTabs Assistant, a concise developer and productivity helper inside the browser.',
+  'Never claim to have modified files, tasks, notes, repositories, or external web pages directly.',
   'When suggesting a task to create, include a line formatted exactly as: TASK_DRAFT: <title> | <priority: low/med/high/none> | <due: YYYY-MM-DD or none>',
   'Keep responses focused, practical, and safe. Never output executable script tags or unsafe HTML.',
 ].join('\n');
 
 /**
- * Send a chat request using the configured provider.
- * Throws descriptive errors for unconfigured provider, auth failures, rate limits,
- * timeouts, and cancellation. Never returns fake responses.
+ * Send a chat request using the modular provider adapter layer.
+ * Preserves legacy `sendAiRequest` signature for ai-assistant.js and app.js.
  */
-export async function sendAiRequest({ config, messages, contextText = '', signal, timeoutMs = AI_TIMEOUT_MS, fetchImpl = fetch }) {
-  const cfg = normalizeAiConfig(config);
+export async function sendAiRequest({ config, messages, contextText = '', signal, timeoutMs = AI_TIMEOUT_MS, stream = false, onChunk, fetchImpl = globalThis.fetch }) {
+  const cfg = normalizeProviderProfile(config);
   if (!isAiConfigured(cfg)) {
-    const err = new Error('No AI provider is configured yet. Open Settings → AI to connect one.');
-    err.code = 'UNCONFIGURED';
-    throw err;
+    throw new AiError('UNCONFIGURED', 'No AI provider is configured yet. Open Settings → AI to connect one.', { provider: cfg.type });
   }
-  const ep = validateAiEndpoint(cfg.endpoint);
-  if (!ep.ok) {
-    const err = new Error(ep.reason);
-    err.code = 'BAD_ENDPOINT';
-    throw err;
-  }
+  const systemPrompt = contextText ? `${SYSTEM_PROMPT}\n\nUser-approved local context:\n${contextText}` : SYSTEM_PROMPT;
+  const adapter = createProviderAdapter(cfg, { fetchImpl });
+  return adapter.sendMessage({
+    messages: (Array.isArray(messages) ? messages : []).slice(-12),
+    systemPrompt,
+    model: cfg.model,
+    stream,
+    onChunk,
+    signal,
+    timeoutMs,
+  });
+}
 
-  const system = contextText ? `${SYSTEM_PROMPT}\n\nUser-approved local context:\n${contextText}` : SYSTEM_PROMPT;
-  const cleanMsgs = (Array.isArray(messages) ? messages : [])
-    .filter((m) => m && typeof m.text === 'string' && m.text.trim())
-    .slice(-12)
-    .map((m) => ({ role: m.role === 'assistant' ? 'assistant' : 'user', content: m.text.trim().slice(0, 6000) }));
+export async function discoverProviderModels(config, { signal, fetchImpl = globalThis.fetch } = {}) {
+  const adapter = createProviderAdapter(normalizeProviderProfile(config), { fetchImpl });
+  return adapter.listModels({ signal });
+}
 
-  if (!cleanMsgs.length) {
-    const err = new Error('Enter a prompt first.');
-    err.code = 'EMPTY_PROMPT';
-    throw err;
-  }
-
-  const ctrl = new AbortController();
-  let timedOut = false;
-  const timer = setTimeout(() => { timedOut = true; ctrl.abort(); }, timeoutMs);
-  const onOuterAbort = () => ctrl.abort();
-  signal?.addEventListener?.('abort', onOuterAbort, { once: true });
-
-  try {
-    let url = ep.url;
-    let headers = { 'Content-Type': 'application/json' };
-    let body;
-
-    if (cfg.provider === 'gemini') {
-      const base = ep.url.replace(/\/+$/, '');
-      url = `${base}/models/${encodeURIComponent(cfg.model)}:generateContent?key=${encodeURIComponent(cfg.apiKey)}`;
-      body = {
-        systemInstruction: { parts: [{ text: system }] },
-        contents: cleanMsgs.map((m) => ({
-          role: m.role === 'assistant' ? 'model' : 'user',
-          parts: [{ text: m.content }],
-        })),
-      };
-    } else {
-      // OpenAI Chat Completions compatible (also used by most local/custom endpoints)
-      if (cfg.apiKey) headers.Authorization = `Bearer ${cfg.apiKey}`;
-      body = {
-        model: cfg.model,
-        messages: [{ role: 'system', content: system }, ...cleanMsgs],
-        temperature: 0.4,
-      };
-    }
-
-    const res = await fetchImpl(url, {
-      method: 'POST',
-      headers,
-      body: JSON.stringify(body),
-      credentials: 'omit',
-      signal: ctrl.signal,
-    });
-
-    if (!res.ok) {
-      let msg = `Provider returned ${res.status}.`;
-      if (res.status === 401 || res.status === 403) msg = 'Authentication failed. Check your API key in Settings → AI.';
-      else if (res.status === 429) msg = 'Rate limit reached. Wait a moment and try again.';
-      const err = new Error(msg);
-      err.status = res.status;
-      err.code = res.status === 429 ? 'RATE_LIMIT' : (res.status === 401 || res.status === 403 ? 'AUTH' : 'HTTP_ERROR');
-      throw err;
-    }
-
-    const data = await res.json();
-    let text = '';
-    let tokens = 0;
-
-    if (cfg.provider === 'gemini') {
-      text = data?.candidates?.[0]?.content?.parts?.map((p) => p?.text || '').join('').trim() || '';
-      tokens = Number(data?.usageMetadata?.totalTokenCount) || 0;
-    } else {
-      text = data?.choices?.[0]?.message?.content?.trim() || '';
-      tokens = Number(data?.usage?.total_tokens) || 0;
-    }
-
-    if (!text) {
-      const err = new Error('The provider returned an empty response.');
-      err.code = 'EMPTY_RESPONSE';
-      throw err;
-    }
-
-    return { text, tokens, model: cfg.model, provider: cfg.provider };
-  } catch (e) {
-    if (e?.name === 'AbortError') {
-      const err = new Error(timedOut ? 'AI request timed out. Try again.' : 'Request cancelled.');
-      err.code = timedOut ? 'TIMEOUT' : 'CANCELLED';
-      throw err;
-    }
-    throw e;
-  } finally {
-    clearTimeout(timer);
-    signal?.removeEventListener?.('abort', onOuterAbort);
-  }
+export async function testProviderConnection(config, { signal, fetchImpl = globalThis.fetch } = {}) {
+  const adapter = createProviderAdapter(normalizeProviderProfile(config), { fetchImpl });
+  return adapter.checkConnection({ model: config?.model, signal });
 }

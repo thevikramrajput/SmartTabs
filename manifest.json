@@ -1,6 +1,6 @@
 {
   "manifest_version": 3,
-  "name": "DevTab",
+  "name": "SmartTabs",
   "version": "1.0.1",
   "description": "A minimal, developer-focused new tab workspace with a layered clock, customizable widgets, search shortcuts, and an app dock.",
   "background": {
@@ -58,10 +58,43 @@
     "favicon",
     "geolocation",
     "identity",
-    "declarativeNetRequestWithHostAccess"
+    "declarativeNetRequestWithHostAccess",
+    "sidePanel",
+    "activeTab",
+    "scripting"
   ],
+  "optional_permissions": [
+    "tabs",
+    "debugger"
+  ],
+  "side_panel": {
+    "default_path": "sidepanel.html"
+  },
+  "action": {
+    "default_title": "Open SmartTabs AI Side Panel"
+  },
   "host_permissions": [
-    "<all_urls>"
+    "https://mail.google.com/*",
+    "https://github.com/*",
+    "https://api.github.com/*",
+    "https://gitlab.com/*",
+    "https://id.atlassian.com/*",
+    "https://*.atlassian.net/*",
+    "https://api.open-meteo.com/*",
+    "https://geocoding-api.open-meteo.com/*",
+    "https://api.pinterest.com/*",
+    "https://*.pinterest.com/*",
+    "https://itunes.apple.com/*",
+    "https://www.google.com/*",
+    "https://huggingface.co/*",
+    "https://*.hf.co/*",
+    "https://api.openai.com/*",
+    "https://generativelanguage.googleapis.com/*",
+    "https://openrouter.ai/*"
+  ],
+  "optional_host_permissions": [
+    "https://*/*",
+    "http://*/*"
   ],
   "icons": {
     "16": "assets/icon16.png",

@@ -47,12 +47,12 @@ async function hasEntry(dir, name) {
 
 /** Is this the folder the running DevTab is loaded from? Throws a message for the person if not. */
 async function checkFolder(dir) {
-  if (await hasEntry(dir, '.git')) throw new Error('That folder is a code project (it has .git). Update it with git instead, or pick the folder you installed DevTab from.');
+  if (await hasEntry(dir, '.git')) throw new Error('That folder is a code project (it has .git). Update it with git instead, or pick the folder you installed SmartTabs from.');
   let m = null;
   try { m = JSON.parse(await readText(dir, 'manifest.json')); } catch { /* not readable */ }
-  if (!m || m.name !== 'DevTab') throw new Error('That isn’t the DevTab folder. Pick the folder that has DevTab’s manifest.json in it.');
+  if (!m || m.name !== 'SmartTabs') throw new Error('That isn’t the SmartTabs folder. Pick the folder that has SmartTabs’s manifest.json in it.');
   const mine = await currentVersion();
-  if (compareVersions(m.version, mine) !== 0) throw new Error(`That folder has DevTab ${m.version}, but ${mine} is running. Pick the folder DevTab is loaded from (see Details on the extensions page).`);
+  if (compareVersions(m.version, mine) !== 0) throw new Error(`That folder has SmartTabs ${m.version}, but ${mine} is running. Pick the folder SmartTabs is loaded from (see Details on the extensions page).`);
 }
 
 /** The BetterTab folder, with permission to edit it. Must start from a click (the browser asks).
@@ -188,14 +188,14 @@ export async function commitFiles(dir, files, onProgress) {
   await discard(dir, STAGING);
   await discard(dir, BACKUP);
   const staging = await dir.getDirectoryHandle(STAGING, { create: true });
-  const leftAsItWas = 'The update didn’t finish writing. Installed DevTab was left as it was.';
+  const leftAsItWas = 'The update didn’t finish writing. Installed SmartTabs was left as it was.';
   try {
     await writeFiles(staging, files, (f) => onProgress?.(f * 0.85));
     const staged = await readText(staging, 'manifest.json');
     const expected = files.has('manifest.json') ? new TextDecoder().decode(files.get('manifest.json')) : '';
     let parsed = null;
     try { parsed = JSON.parse(staged); } catch { /* checked below */ }
-    if (!staged || staged !== expected || !parsed || parsed.name !== 'DevTab') throw new Error(leftAsItWas);
+    if (!staged || staged !== expected || !parsed || parsed.name !== 'SmartTabs') throw new Error(leftAsItWas);
   } catch (err) {
     await discard(dir, STAGING);
     if (err instanceof Error && err.message === leftAsItWas) throw err;
@@ -227,10 +227,10 @@ export async function commitFiles(dir, files, onProgress) {
     } catch {
       undone = false;
     }
-    if (!undone) throw new Error('The update stopped halfway and could not be undone. Download DevTab.zip and replace the folder by hand.');
+    if (!undone) throw new Error('The update stopped halfway and could not be undone. Download SmartTabs.zip and replace the folder by hand.');
     await discard(dir, STAGING);
     await discard(dir, BACKUP);
-    throw new Error('The update didn’t finish installing. Installed DevTab was left as it was.');
+    throw new Error('The update didn’t finish installing. Installed SmartTabs was left as it was.');
   }
   await discard(dir, STAGING).catch(() => {});
   await discard(dir, BACKUP).catch(() => {});
@@ -242,16 +242,16 @@ export async function commitFiles(dir, files, onProgress) {
  * Resolves just before BetterTab reloads itself; throws an Error with a message for the person.
  */
 export async function installUpdate(rel, onStep = () => {}, { beforePick } = {}) {
-  if (!UPDATES_CONFIGURED) throw new Error('Updates aren’t configured for this build of DevTab yet.');
-  if (!canUpdateInPlace()) throw new Error('This browser can’t update DevTab in place. Use Download instead.');
+  if (!UPDATES_CONFIGURED) throw new Error('Updates aren’t configured for this build of SmartTabs yet.');
+  if (!canUpdateInPlace()) throw new Error('This browser can’t update SmartTabs in place. Use Download instead.');
   // Never install from a saved record (it could have come from an imported file): ask GitHub now,
   // and only accept a zip from this repository's own releases.
   onStep('Checking GitHub…', null);
   rel = await freshRelease().catch(() => null);
   if (!rel) throw new Error('Couldn’t reach GitHub to check the release. Try again in a moment.');
-  if (!isReleaseZip(rel.download)) throw new Error('This release has no DevTab zip to install. Use Download instead.');
+  if (!isReleaseZip(rel.download)) throw new Error('This release has no SmartTabs zip to install. Use Download instead.');
   if (compareVersions(rel.version, await currentVersion()) <= 0) throw new Error('You already have the latest version.');
-  onStep('Choose your DevTab folder…', null);
+  onStep('Choose your SmartTabs folder…', null);
   const dir = await folderToUpdate(beforePick);
   onStep('Downloading…', 0);
   const buf = await download(rel.download, (f) => onStep(`Downloading… ${Math.round(f * 100)}%`, f * 0.7));
@@ -259,8 +259,8 @@ export async function installUpdate(rel, onStep = () => {}, { beforePick } = {})
   const files = stripTop(await unzip(buf));
   let m = null;
   try { m = JSON.parse(new TextDecoder().decode(files.get('manifest.json'))); } catch { /* checked below */ }
-  if (!m || m.name !== 'DevTab') throw new Error('The download isn’t a DevTab release.');
-  if (compareVersions(m.version, await currentVersion()) <= 0) throw new Error(`The download is DevTab ${m.version}, which isn’t newer than what you have.`);
+  if (!m || m.name !== 'SmartTabs') throw new Error('The download isn’t a SmartTabs release.');
+  if (compareVersions(m.version, await currentVersion()) <= 0) throw new Error(`The download is SmartTabs ${m.version}, which isn’t newer than what you have.`);
   if (compareVersions(m.version, rel.version) !== 0) throw new Error('The download doesn’t match the release on GitHub. Use Download instead.');
   onStep('Installing…', 0.75);
   if (globalThis.navigator?.locks?.query) {
@@ -273,13 +273,13 @@ export async function installUpdate(rel, onStep = () => {}, { beforePick } = {})
     let disk = null;
     try { disk = JSON.parse(await readText(dir, 'manifest.json')); } catch { /* checked below */ }
     const mine = await currentVersion();
-    if (!disk || disk.name !== 'DevTab' || compareVersions(disk.version, mine) !== 0) {
-      throw new Error('The DevTab folder changed while this update was downloading. Try again.');
+    if (!disk || disk.name !== 'SmartTabs' || compareVersions(disk.version, mine) !== 0) {
+      throw new Error('The SmartTabs folder changed while this update was downloading. Try again.');
     }
     if (compareVersions(m.version, disk.version) <= 0) throw new Error('You already have the latest version.');
     await commitFiles(dir, files, (f) => onStep(`Installing… ${Math.round(f * 100)}%`, 0.75 + f * 0.25));
     await store.set({ [JUST_UPDATED]: m.version }); // the next new tab says "Updated to …"
-    onStep('Restarting DevTab…', 1);
+    onStep('Restarting SmartTabs…', 1);
     await new Promise((resolve) => setTimeout(() => { try { chrome.runtime.reload(); } finally { resolve(); } }, 600));
   });
 }

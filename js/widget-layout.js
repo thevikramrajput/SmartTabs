@@ -26,6 +26,7 @@ export const WIDGET_RESIZE_CONSTRAINTS = {
   jira:       { minW: 3, minH: 2, maxW: 6, maxH: 6 },
   gaccounts:  { minW: 2, minH: 2, maxW: 4, maxH: 4 },
   projects:   { minW: 3, minH: 2, maxW: 8, maxH: 6 },
+  spotify:    { minW: 2, minH: 2, maxW: 6, maxH: 6 },
 };
 
 const DEFAULT_CONSTRAINTS = { minW: 2, minH: 2, maxW: 6, maxH: 6 };
@@ -283,6 +284,125 @@ export function planMove(g, list, dragged, rawX, rawY) {
   }
 
   return { target: { gx: tx, gy: ty }, positions, displaced };
+}
+
+/**
+ * Computes how many columns fit comfortably inside `viewW` at >= `minUnit` cell size,
+ * capped at the full-screen `fitAcross` column count and floored at 2 columns (mobile).
+ */
+export function computeResponsiveCols(viewW, fitAcross, minUnit, ratioX) {
+  const safeRatio = Number.isFinite(ratioX) && ratioX >= 0 ? ratioX : 2 / 9;
+  const safeMin = Number.isFinite(minUnit) && minUnit > 0 ? minUnit : 63;
+  const safeFit = Math.max(2, Math.round(fitAcross || 14));
+  const safeView = Number.isFinite(viewW) && viewW > 0 ? viewW : safeFit * safeMin;
+  const minPitch = safeMin * (1 + safeRatio);
+  const cols = Math.floor((safeView + safeMin * safeRatio) / minPitch);
+  return Math.max(2, Math.min(safeFit, cols));
+}
+
+/**
+ * Pure, non-mutating responsive widget layout planner.
+ * Keeps the user's saved/preferred `(w.gx, w.gy, w.cw, w.rh)` completely untouched.
+ *
+ * - When all saved widgets fit at their preferred `(gx, gy, cw, rh)` inside `g`,
+ *   returns `{ positions, across, down, reflowed: false }` with exact preferred coordinates.
+ * - When the viewport is narrower/smaller, anchors left-half widgets to the left edge and
+ *   right-half widgets relative to the right edge, clamps displayed spans non-destructively,
+ *   places widgets collision-free (expanding temporary `down` rows if needed), and returns
+ *   `{ positions, across, down, reflowed: true }`.
+ */
+export function computeResponsiveLayout(list, g, { refAcross, refDown } = {}) {
+  const positions = new Map();
+  const safeAcross = Math.max(2, Math.round(g?.across || 14));
+  const safeDown = Math.max(2, Math.round(g?.down || 6));
+  const items = (Array.isArray(list) ? list : [])
+    .map((w, idx) => ({ w, idx }))
+    .filter(({ w }) => w && w.id != null);
+
+  if (!items.length) {
+    return { positions, across: safeAcross, down: safeDown, reflowed: false };
+  }
+
+  // Deterministic order: placed widgets first, then explicit order, then stable original index.
+  items.sort((a, b) =>
+    ((a.w.gx == null) - (b.w.gx == null))
+    || ((a.w.order ?? 0) - (b.w.order ?? 0))
+    || (a.idx - b.idx));
+
+  let needX = 0;
+  let needY = 0;
+  let allHaveCoords = true;
+  for (const { w } of items) {
+    if (w.gx == null || w.gy == null) { allHaveCoords = false; continue; }
+    const [cw, ch] = cellsOf(w);
+    needX = Math.max(needX, w.gx + cw);
+    needY = Math.max(needY, w.gy + ch);
+  }
+
+  // Fast exact path: restore exact preferred coordinates & dimensions when everything fits.
+  if (allHaveCoords && needX <= safeAcross && needY <= Math.max(safeDown, refDown || 0)) {
+    const exactBox = { across: safeAcross, down: Math.max(safeDown, needY) };
+    const exactTaken = new Set();
+    let exactOk = true;
+    for (const { w } of items) {
+      const [cw, ch] = cellsOf(w);
+      if (!fitsAt(exactBox, exactTaken, w.gx, w.gy, cw, ch)) { exactOk = false; break; }
+      positions.set(w.id, { gx: w.gx, gy: w.gy, cw, rh: ch });
+      occupy(exactTaken, w.gx, w.gy, cw, ch);
+    }
+    if (exactOk) {
+      return { positions, across: exactBox.across, down: exactBox.down, reflowed: false };
+    }
+    positions.clear();
+  }
+
+  // Temporary responsive reflow path (NEVER mutates `w`!).
+  const baseAcross = Math.max(safeAcross, refAcross || 0, needX);
+  const gridBox = { across: safeAcross, down: safeDown };
+  const taken = new Set();
+
+  for (const { w } of items) {
+    const [prefW, prefH] = cellsOf(w);
+    const [effW, effH] = effectiveCells(w, gridBox);
+    let wantX;
+    let wantY;
+
+    if (w.gx == null || w.gy == null) {
+      wantX = Math.max(0, safeAcross - effW);
+      wantY = 0;
+    } else if (safeAcross >= baseAcross) {
+      wantX = Math.max(0, Math.min(w.gx, safeAcross - effW));
+      wantY = Math.max(0, w.gy);
+    } else if (w.gx + prefW > baseAcross / 2) {
+      // Right-half widget: preserve distance from the right edge so side rails stay balanced.
+      const rightGap = Math.max(0, baseAcross - (w.gx + prefW));
+      wantX = Math.max(0, Math.min(safeAcross - effW, safeAcross - effW - rightGap));
+      wantY = Math.max(0, w.gy);
+    } else {
+      // Left-half widget: preserve column relative to left edge.
+      wantX = Math.max(0, Math.min(w.gx, safeAcross - effW));
+      wantY = Math.max(0, w.gy);
+    }
+
+    if (wantY + effH > gridBox.down) gridBox.down = wantY + effH;
+    let spot = fitsAt(gridBox, taken, wantX, wantY, effW, effH)
+      ? { x: wantX, y: wantY }
+      : nearestSpot(gridBox, taken, wantX, wantY, effW, effH);
+
+    // If compact viewport is full vertically, extend temporary rows instead of overlapping.
+    let guard = 0;
+    while (!spot && guard < 12) {
+      gridBox.down += effH;
+      spot = nearestSpot(gridBox, taken, wantX, wantY, effW, effH);
+      guard++;
+    }
+    if (!spot) spot = { x: Math.max(0, Math.min(wantX, safeAcross - effW)), y: Math.max(0, gridBox.down - effH) };
+
+    positions.set(w.id, { gx: spot.x, gy: spot.y, cw: effW, rh: effH });
+    occupy(taken, spot.x, spot.y, effW, effH);
+  }
+
+  return { positions, across: gridBox.across, down: gridBox.down, reflowed: true };
 }
 
 /**

@@ -17,7 +17,7 @@
 
 | Feature | Threat | Mitigation |
 |---|---|---|
-| **Spotify Widget** | OAuth token theft / CSRF / Implicit Grant exposure | Use **Authorization Code Flow with PKCE** (`S256` code challenge + random `state` verification); zero client secret; store tokens in `spotify:auth` (backup-excluded); clear tokens cleanly on Disconnect. |
+| **Spotify Widget** | *(SUPERSEDED by [PHASE4_SECURITY.md](./PHASE4_SECURITY.md))* OAuth token theft / CSRF / Implicit Grant exposure | Use **Authorization Code Flow with PKCE** (`S256` code challenge + random `state` verification); zero client secret; store tokens in `spotify:auth` (backup-excluded); clear tokens cleanly on Disconnect. |
 | **Spotify Widget** | Spoofed/fake playback state | Update UI strictly from confirmed Spotify Web API HTTP responses (`200`/`204`), never optimistically fake success on `403`/`404`/`429`. |
 | **YouTube Keep Watching** | Malicious/unsafe URLs or thumbnails from DOM | Validate `url` (must match `https://www.youtube.com/watch?v=...`) and thumbnail (`https:` only via `safeHttpUrl()`). Escape/use `textContent` for titles & channel names. |
 | **YouTube Keep Watching** | Tracking private/incognito browsing or ads | Check `chrome.extension.inIncognitoContext`, ignore ad overlays (`ad-showing`), skip videos < 60s, provide per-item Delete + Clear History + global toggle. |

@@ -39,9 +39,31 @@ async function readGmailSlot(u) {
   }
 }
 
+// Configure extension action click to open the native SmartTabs AI Side Panel (Phase 4.5B).
+try {
+  chrome.sidePanel?.setPanelBehavior?.({ openPanelOnActionClick: true }).catch(() => {});
+} catch { /* unsupported in older browsers */ }
+
 chrome.runtime.onMessage.addListener((msg, sender, reply) => {
-  // Only BetterTab's own pages ask (content scripts on websites never send this).
-  if (msg?.type !== 'gmail-slot' || sender.id !== chrome.runtime.id || sender.tab?.url?.startsWith('http')) return false;
+  // Only SmartTabs' own extension pages may invoke these handlers (never content scripts).
+  if (sender.id !== chrome.runtime.id || sender.tab?.url?.startsWith('http')) return false;
+
+  if (msg?.type === 'open-sidepanel') {
+    const winId = sender.tab?.windowId;
+    if (typeof msg.prompt === 'string' && msg.prompt.trim() && chrome.storage?.session?.set) {
+      chrome.storage.session.set({
+        'ai:pendingPrompt': { prompt: msg.prompt.trim().slice(0, 8000), autoSend: Boolean(msg.autoSend), ts: Date.now() },
+      }).catch(() => {});
+    }
+    if (typeof winId === 'number' && chrome.sidePanel?.open) {
+      chrome.sidePanel.open({ windowId: winId }).then(() => reply({ ok: true })).catch(() => reply({ ok: false }));
+      return true;
+    }
+    reply({ ok: false });
+    return false;
+  }
+
+  if (msg?.type !== 'gmail-slot') return false;
   readGmailSlot(Number(msg.u) | 0).then(reply);
   return true; // reply comes later
 });

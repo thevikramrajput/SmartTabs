@@ -21,6 +21,7 @@ import { extraWidgets } from './widgets-more.js';
 import { teamWidgets } from './team-widgets.js';
 import { googleWidgets } from './google-widget.js';
 import { projectWidgets } from './projects-widget.js';
+import { spotifyWidgets } from './spotify-widget.js';
 import { reorderFolderIds } from './dev-helpers.js';
 import { fmtTime, use24 } from './timefmt.js';
 import { tidyHints } from './settings-ui.js';
@@ -28,6 +29,7 @@ import {
   CELLS, cellsOf, effectiveCells, getResizeConstraints, hasCustomSize,
   takenBy, fitsAt, nearestSpot, planMove, stepMove,
   snapResizeDims, planResize, stepResize, nearestPreset,
+  computeResponsiveCols, computeResponsiveLayout,
 } from './widget-layout.js';
 import {
   localDayKey, PRIORITY_ORDER, PRIORITY_LABEL, normalizeTodoItem,
@@ -857,7 +859,7 @@ export const WIDGET_TYPES = {
 /* ---------- Pinterest ---------- */
 const pinMemo = new Map(); // widget id -> last pins, so a settings change redraws instantly
 
-Object.assign(WIDGET_TYPES, extraWidgets, teamWidgets, googleWidgets, projectWidgets);
+Object.assign(WIDGET_TYPES, extraWidgets, teamWidgets, googleWidgets, projectWidgets, spotifyWidgets);
 
 WIDGET_TYPES.pinterest = {
   name: 'Pinterest',
@@ -1047,7 +1049,7 @@ async function accountEditor(box, w, changed, redraw) {
   const auth = await P.getAuth();
   box.innerHTML = '';
   if (!P.canSignIn()) {
-    box.innerHTML = '<p class="pn-hint">Sign-in works when DevTab runs as a Chrome extension.</p>';
+    box.innerHTML = '<p class="pn-hint">Sign-in works when SmartTabs runs as a Chrome extension.</p>';
     return;
   }
   if (auth.token) {
@@ -1241,8 +1243,21 @@ function fmtHrs(min) {
 export const isKnownWidget = (type) => typeof type === 'string' && Object.hasOwn(WIDGET_TYPES, type);
 
 export function createWidgetLayer({ layer, getList, save, getBounds, getSettings, apps, modes }) {
-  // The area widgets may occupy: below the mode switcher, above the cards and bar.
-  const bounds = (opts) => (getBounds ? getBounds(opts) : { left: 8, top: 8, right: innerWidth - 8, bottom: innerHeight - 8 });
+  // Effective CSS zoom on the widget layer (supports default --page-scale: 0.9).
+  const zoomOf = (node) => {
+    const z = node ? parseFloat(getComputedStyle(node).zoom) : 1;
+    return Number.isFinite(z) && z > 0 ? z : 1;
+  };
+  const uiZoom = () => zoomOf(layer);
+  const vpW = () => innerWidth / uiZoom();
+  const vpH = () => innerHeight / uiZoom();
+
+  // The area widgets may occupy, converted from visual viewport px to widget-layer local px.
+  const bounds = (opts) => {
+    const z = uiZoom();
+    const raw = getBounds ? getBounds(opts) : { left: 8, top: 8, right: innerWidth - 8, bottom: innerHeight - 8 };
+    return { left: raw.left / z, top: raw.top / z, right: raw.right / z, bottom: raw.bottom / z };
+  };
   function clampTo(x, y, w, h) {
     const b = bounds();
     return {
@@ -1272,18 +1287,23 @@ export function createWidgetLayer({ layer, getList, save, getBounds, getSettings
   // a shorter one cuts it off above the bar. Both cut edges fade out.
   let scrollX = 0;
   let view = { left: 0, right: innerWidth, bottom: innerHeight, maxX: 0 };
+  // Latest non-mutating responsive layout map (keeps preferred w.gx/w.gy/w.cw/w.rh separate from display).
+  let lastLayout = { positions: new Map(), across: 14, down: 6, reflowed: false };
   const hbar = document.createElement('div');
   hbar.className = 'w-hbar';
   hbar.innerHTML = '<span></span>';
   layer.append(hbar);
   // Columns and the full-screen cell size for widget-area bounds b, and how many rows fit.
   function measure(b) {
+    const z = uiZoom();
+    const lw = innerWidth / z;
+    const lh = innerHeight / z;
     const viewW = b.right - b.left;
     const chrome = Math.max(0, outerHeight - innerHeight);
-    const fullW = Math.max(innerWidth, screen.availWidth || innerWidth);
-    const fullH = Math.max(innerHeight, (screen.availHeight || innerHeight) - chrome);
-    const width = viewW + (fullW - innerWidth);
-    const height = (b.bottom - b.top) + (fullH - innerHeight);
+    const fullW = Math.max(lw, (screen.availWidth || innerWidth) / z);
+    const fullH = Math.max(lh, ((screen.availHeight || innerHeight) - chrome) / z);
+    const width = viewW + (fullW - lw);
+    const height = (b.bottom - b.top) + (fullH - lh);
     // Start from a 2×2 about a fifth of the screen tall, then grow the cells a little
     // so the columns fill the full width exactly, edge to edge with the top buttons.
     // Laptop screens use a fixed 14 columns instead (see LAPTOP_COLS).
@@ -1338,34 +1358,39 @@ export function createWidgetLayer({ layer, getList, save, getBounds, getSettings
       needX = Math.max(needX, x.gx + cw); needY = Math.max(needY, x.gy + ch);
     }
     const down = Math.max(2, rows, needY);
-    // Widgets placed on a wider grid (another screen, or before laptops got 14 columns) move in
-    // to fit when they can; only when they can't does the grid stay wider and scroll sideways.
-    const across = needX <= fitAcross || packs(fitAcross, down) ? fitAcross
-      : Math.max(fitAcross, Math.min(needX, fitAcross * 2));
-    // A smaller window shrinks the whole grid to fit, both ways, keeping every widget's spot.
-    // Only once a 2×2 would drop below ~140px does it stop shrinking and get cut off instead.
-    const fitW = viewW / (across + (across - 1) * ratioX);
-    const fitH = (b.bottom - b.top) / (down + (down - 1) * ratioY);
     const MIN = 140 / (2 + ratioX);
-    const unit = Math.max(Math.min(fullUnit, fitW, fitH), Math.min(fullUnit, MIN));
+    // Compute how many columns fit comfortably in the current viewport (never < 2).
+    // On desktop/fullscreen this equals fitAcross; on smaller windows it reflows cleanly
+    // with zero horizontal overflow while preserving the user's saved desktop positions.
+    const viewCols = gridOn() ? computeResponsiveCols(viewW, fitAcross, MIN, ratioX) : fitAcross;
+    const isNarrow = gridOn() && viewCols < fitAcross;
+    const across = isNarrow
+      ? viewCols
+      : (needX <= fitAcross || packs(fitAcross, down) ? fitAcross : Math.max(fitAcross, Math.min(needX, fitAcross * 2)));
+    const gridDown = isNarrow ? Math.max(2, rows) : down;
+    const fitW = viewW / (across + (across - 1) * ratioX);
+    const fitH = (b.bottom - b.top) / (gridDown + (gridDown - 1) * ratioY);
+    const unit = isNarrow
+      ? Math.max(Math.min(fullUnit, fitW), Math.min(fitW, MIN * 0.85))
+      : Math.max(Math.min(fullUnit, fitW, fitH), Math.min(fullUnit, MIN));
     const gap = unit * ratioX, gapY = unit * ratioY; // between columns, between rows
     layer.style.setProperty('--wu', unit + 'px');
     layer.style.setProperty('--wg', gap + 'px');
     layer.style.setProperty('--wgy', gapY + 'px');
     const pitch = unit + gap, pitchY = unit + gapY;
     const canvasW = across * pitch - gap;
-    const maxX = canvasW - viewW > 1 ? Math.round(canvasW - viewW) : 0;
+    const maxX = isNarrow ? 0 : (canvasW - viewW > 1 ? Math.round(canvasW - viewW) : 0);
     scrollX = Math.min(Math.max(0, scrollX), maxX);
     // A short window can leave the shrunken grid narrower than the window: keep it centred.
     const left = b.left - scrollX + Math.max(0, (viewW - canvasW) / 2);
     // When it scrolls sideways, the widgets end a little higher to make room for the scrollbar.
     view = { left: b.left, right: b.right, bottom: b.bottom - (maxX > 0 ? 24 : 0), maxX, canvasW, viewW };
-    const g = { across, down, left, top: b.top, pitch, pitchY, unit, gap, gapY };
-    const key = `${across}:${down}:${left}:${b.top}:${pitch}:${pitchY}`;
+    const g = { across, down: gridDown, refAcross: Math.max(fitAcross, needX), refDown: down, left, top: b.top, pitch, pitchY, unit, gap, gapY, isNarrow, viewW };
+    const key = `${across}:${gridDown}:${left}:${b.top}:${pitch}:${pitchY}`;
     if (key !== gridKey) {
       gridKey = key;
       cellsEl.style.cssText = `left:${left}px;top:${b.top}px;grid-template-columns:repeat(${across},${unit}px);grid-auto-rows:${unit}px;gap:${gapY}px ${gap}px`;
-      cellsEl.innerHTML = '<span></span>'.repeat(across * down);
+      cellsEl.innerHTML = '<span></span>'.repeat(across * gridDown);
       Object.assign(layer.querySelector('.w-zone').style, {
         left: b.left + 'px', top: b.top + 'px', width: viewW + 'px', height: (b.bottom - b.top) + 'px',
       });
@@ -1379,17 +1404,20 @@ export function createWidgetLayer({ layer, getList, save, getBounds, getSettings
   const FADE = 44;
   function cutEdges() {
     const grid = gridOn();
+    const z = uiZoom();
+    const lw = innerWidth / z;
     for (const el of mounted.values()) {
-      if (!grid || el.classList.contains('dragging')) { el.style.maskImage = el.style.webkitMaskImage = ''; continue; }
+      if (!grid || layer.classList.contains('w-mobile') || el.classList.contains('dragging')) { el.style.maskImage = el.style.webkitMaskImage = ''; continue; }
       const r = el.getBoundingClientRect();
-      const fadeL = view.maxX > 0 && scrollX > 0 && r.left < FADE;
-      const fadeR = view.maxX > 0 && scrollX < view.maxX && r.right > innerWidth - FADE;
-      const fadeB = r.bottom > view.bottom + 1;
+      const rl = r.left / z, rr = r.right / z, rt = r.top / z, rb = r.bottom / z;
+      const fadeL = view.maxX > 0 && scrollX > 0 && rl < FADE;
+      const fadeR = view.maxX > 0 && scrollX < view.maxX && rr > lw - FADE;
+      const fadeB = rb > view.bottom + 1;
       if (!fadeL && !fadeR && !fadeB) { el.style.maskImage = el.style.webkitMaskImage = ''; continue; }
       // The mask reaches PAD px past the widget on every side, so its shadow isn't cut away.
-      const PAD = 70, ox = r.left - PAD, oy = r.top - PAD;
+      const PAD = 70, ox = rl - PAD, oy = rt - PAD;
       const x0 = fadeL ? `transparent ${-ox}px, #000 ${FADE - ox}px` : '#000 0';
-      const x1 = fadeR ? `#000 ${innerWidth - FADE - ox}px, transparent ${innerWidth - ox}px` : '#000 100%';
+      const x1 = fadeR ? `#000 ${lw - FADE - ox}px, transparent ${lw - ox}px` : '#000 100%';
       const yEnd = view.bottom - oy;
       const y = fadeB ? `#000 ${yEnd - FADE}px, transparent ${yEnd}px` : '#000 100%';
       const m = `linear-gradient(to right, ${x0}, ${x1}), linear-gradient(to bottom, #000 0, ${y})`;
@@ -1524,15 +1552,18 @@ export function createWidgetLayer({ layer, getList, save, getBounds, getSettings
   }
 
   // Applies custom or preset span attributes/variables non-destructively (never mutates w.cw/w.rh).
-  function applyWidgetSpan(el, w, g = null) {
+  function applyWidgetSpan(el, w, g = null, dispOverride = null) {
     const custom = hasCustomSize(w);
     const [rawW, rawH] = cellsOf(w);
-    const [dispW, dispH] = g ? effectiveCells(w, g) : [rawW, rawH];
+    const [dispW, dispH] = dispOverride
+      ? [dispOverride.cw, dispOverride.rh]
+      : (g ? effectiveCells(w, g) : [rawW, rawH]);
+    const clampedCustom = custom || dispW !== rawW || dispH !== rawH;
     const constraints = getResizeConstraints(w.type, w);
     const allowed = sizesOf(w.type).map(([id]) => id);
-    const presetClass = custom ? nearestPreset(dispW, dispH, allowed) : w.size;
+    const presetClass = clampedCustom ? nearestPreset(dispW, dispH, allowed) : w.size;
     for (const s of ['2x2', '2x4', '4x2', '4x4', '6x4']) el.classList.toggle(`size-${s}`, s === presetClass);
-    if (custom) {
+    if (clampedCustom) {
       el.dataset.customSize = 'true';
       el.dataset.cw = String(dispW);
       el.dataset.rh = String(dispH);
@@ -1702,25 +1733,25 @@ export function createWidgetLayer({ layer, getList, save, getBounds, getSettings
 
   function placeMenu(w, at = null, box = menu) {
     const el = mounted.get(w.id);
-    const mw = box.offsetWidth, mh = box.offsetHeight, gap = 12;
+    const mz = zoomOf(box);
+    const mw = box.offsetWidth * mz, mh = box.offsetHeight * mz, gap = 12;
     const clampTop = (t) => Math.max(8, Math.min(t, innerHeight - mh - 8));
+    const setPos = (vx, vy) => { box.style.left = (vx / mz) + 'px'; box.style.top = (vy / mz) + 'px'; };
     const r = el?.getBoundingClientRect();
     if (r?.width) {
       const roomR = innerWidth - r.right - gap - 8, roomL = r.left - gap - 8;
       if (roomR >= mw || roomL >= mw) {
-        box.style.left = (roomR >= roomL ? r.right + gap : r.left - gap - mw) + 'px';
-        box.style.top = clampTop(r.top) + 'px';
+        setPos(roomR >= roomL ? r.right + gap : r.left - gap - mw, clampTop(r.top));
         return;
       }
-      const left = Math.max(8, Math.min(r.left, innerWidth - mw - 8)) + 'px';
-      if (innerHeight - r.bottom - gap - 8 >= mh) { box.style.left = left; box.style.top = r.bottom + gap + 'px'; return; }
-      if (r.top - gap - 8 >= mh) { box.style.left = left; box.style.top = r.top - gap - mh + 'px'; return; }
+      const left = Math.max(8, Math.min(r.left, innerWidth - mw - 8));
+      if (innerHeight - r.bottom - gap - 8 >= mh) { setPos(left, r.bottom + gap); return; }
+      if (r.top - gap - 8 >= mh) { setPos(left, r.top - gap - mh); return; }
     }
     // No room around it: at the pointer, or over the widget's corner.
     const x = at?.clientX ?? r?.right ?? innerWidth / 2;
     const y = at?.clientY ?? r?.top ?? 8;
-    box.style.left = Math.max(8, Math.min(x - mw, innerWidth - mw - 8)) + 'px';
-    box.style.top = clampTop(y) + 'px';
+    setPos(Math.max(8, Math.min(x - mw, innerWidth - mw - 8)), clampTop(y));
   }
 
   function drawMenu(w) {
@@ -2029,7 +2060,7 @@ export function createWidgetLayer({ layer, getList, save, getBounds, getSettings
         const p = spotFor(g, w) || wantOf(g, w, cellsOf(w)[0]);
         const at = cellPx(g, p);
         w.gx = p.x; w.gy = p.y;
-        w.dock = 'free'; w.x = at.x / innerWidth; w.y = at.y / innerHeight;
+        w.dock = 'free'; w.x = at.x / vpW(); w.y = at.y / vpH();
       }
       save();
     }
@@ -2044,46 +2075,84 @@ export function createWidgetLayer({ layer, getList, save, getBounds, getSettings
     }
   }
 
-  // Placed widgets first, so older ones without a cell fill in around them.
+  // Pure responsive grid rendering: separates saved preferred layout (w.gx/w.gy/w.cw/w.rh)
+  // from temporary compact-viewport reflow. Never overwrites saved positions or writes to storage on resize.
   function renderGrid(list) {
     const g = grid();
-    let changed = false;
-    const order = [...list].sort((a, b) => (a.gx == null) - (b.gx == null) || (a.order ?? 0) - (b.order ?? 0));
-    const placed = [];
-    for (const w of order) {
+    const isMobile = gridOn() && g.viewW < 620;
+    const plan = computeResponsiveLayout(list, g, { refAcross: g.refAcross, refDown: g.refDown });
+    lastLayout = plan;
+    // Keep visual grid overlay sized to the active (possibly reflowed) row count.
+    const cellsCount = plan.across * plan.down;
+    if (cellsEl.children.length !== cellsCount) cellsEl.innerHTML = '<span></span>'.repeat(cellsCount);
+    layer.classList.toggle('w-reflowed', plan.reflowed);
+    layer.classList.toggle('w-mobile', isMobile);
+
+    if (isMobile) {
+      // UX-18-02: Readable single-column stack strictly below the hero clock/date header.
+      // Never mutates stored widget coordinates or dimensions (w.gx/w.gy/w.cw/w.rh).
+      const z = uiZoom();
+      const timeEl = document.querySelector('.time');
+      const timeBottom = timeEl ? (timeEl.getBoundingClientRect().bottom / z + 14) : g.top;
+      layer.style.setProperty('--w-mobile-top', Math.max(g.top, Math.round(timeBottom)) + 'px');
+      const ordered = [...list].sort((a, b) => ((a.gy ?? 0) - (b.gy ?? 0)) || ((a.gx ?? 0) - (b.gx ?? 0)) || ((a.order ?? 0) - (b.order ?? 0)));
+      for (const w of ordered) {
+        const el = mounted.get(w.id) || build(w);
+        if (!el) continue;
+        mounted.set(w.id, el);
+        el.classList.add('free');
+        const p = plan.positions.get(w.id);
+        if (!el.classList.contains('resizing') && p) applyWidgetSpan(el, w, g, p);
+        el.style.left = '';
+        el.style.top = '';
+        free.append(el);
+      }
+      cutEdges();
+      return;
+    }
+
+    layer.style.removeProperty('--w-mobile-top');
+    let assignedLegacy = false;
+    for (const w of list) {
       const el = mounted.get(w.id) || build(w);
       if (!el) continue;
       mounted.set(w.id, el);
-      const [cw, ch] = effectiveCells(w, g);
-      const taken = takenBy(placed);
-      const want = wantOf(g, w, cw);
-      let p = fitsAt(g, taken, want.x, want.y, cw, ch) ? want : nearestSpot(g, taken, want.x, want.y, cw, ch);
-      if (p && (w.gx !== p.x || w.gy !== p.y)) { w.gx = p.x; w.gy = p.y; changed = true; }
-      // No room on this window size: keep it on screen rather than hide it.
-      if (!p) p = { x: Math.max(0, Math.min(want.x, g.across - cw)), y: Math.max(0, Math.min(want.y, g.down - ch)) };
-      placed.push({ gx: p.x, gy: p.y, size: w.size, cw, rh: ch, type: w.type });
+      const p = plan.positions.get(w.id);
+      if (!p) continue;
+      // Assign initial preferred coordinates ONLY to legacy unplaced widgets on a full (non-reflowed) grid.
+      if (!plan.reflowed && (w.gx == null || w.gy == null)) {
+        w.gx = p.gx; w.gy = p.gy;
+        assignedLegacy = true;
+      }
       el.classList.add('free');
-      if (!el.classList.contains('resizing')) applyWidgetSpan(el, w, g);
+      if (!el.classList.contains('resizing')) applyWidgetSpan(el, w, g, p);
       free.append(el);
-      const px = cellPx(g, p);
+      const px = cellPx(g, { x: p.gx, y: p.gy });
       el.style.left = px.x + 'px';
       el.style.top = px.y + 'px';
     }
     cutEdges();
-    if (changed) save();
+    if (assignedLegacy) save();
   }
 
   // Free widgets are stored as fractions of the window so they keep their spot on resize.
   function place(el, w) {
+    const z = uiZoom();
     const r = el.getBoundingClientRect();
-    const p = clampTo(w.x * innerWidth, w.y * innerHeight, r.width, r.height);
+    const p = clampTo(w.x * vpW(), w.y * vpH(), r.width / z, r.height / z);
     el.style.left = p.x + 'px';
     el.style.top = p.y + 'px';
   }
+  // rAF-throttled viewport resize handler: recalculates responsive display layout without storage writes.
+  let resizeRaf = 0;
   addEventListener('resize', () => {
-    if (gridOn()) return render();
-    grid();
-    getList().filter((w) => w.dock === 'free').forEach((w) => mounted.has(w.id) && place(mounted.get(w.id), w));
+    if (resizeRaf) return;
+    resizeRaf = requestAnimationFrame(() => {
+      resizeRaf = 0;
+      if (gridOn()) { render(); return; }
+      grid();
+      getList().filter((w) => w.dock === 'free').forEach((w) => mounted.has(w.id) && place(mounted.get(w.id), w));
+    });
   });
 
   /* ---------- moving & resizing ---------- */
@@ -2109,17 +2178,30 @@ export function createWidgetLayer({ layer, getList, save, getBounds, getSettings
   const HOLD = 240;    // ms to press and hold anywhere else in the widget to pick it up
   const WOBBLE = 6;    // px the pointer may drift while holding
 
-  function commitPlan(g, list, plan, movedLabel = '') {
+  // Helper: list view using current displayed coordinates when temporarily reflowed.
+  const displayListOf = (list) => {
+    if (!lastLayout.reflowed) return list;
+    return list.map((it) => {
+      const p = lastLayout.positions.get(it.id);
+      return p ? { ...it, gx: p.gx, gy: p.gy, cw: p.cw, rh: p.rh } : it;
+    });
+  };
+  const gridForPlan = (g) => (lastLayout.reflowed ? { ...g, across: lastLayout.across, down: Math.max(g.down, lastLayout.down) } : g);
+
+  function commitPlan(g, list, plan, movedLabel = '', primaryId = null) {
     if (!plan) return false;
     for (const item of list) {
+      // While temporarily reflowed, only persist the widget the user explicitly moved so
+      // temporarily shifted neighbors keep their original saved desktop positions.
+      if (lastLayout.reflowed && primaryId && item.id !== primaryId) continue;
       const pos = plan.positions.get(item.id);
       if (!pos) continue;
       const at = cellPx(g, pos);
       item.gx = pos.gx;
       item.gy = pos.gy;
       item.dock = 'free';
-      item.x = at.x / innerWidth;
-      item.y = at.y / innerHeight;
+      item.x = at.x / vpW();
+      item.y = at.y / vpH();
     }
     save();
     render();
@@ -2129,13 +2211,15 @@ export function createWidgetLayer({ layer, getList, save, getBounds, getSettings
 
   function moveByStep(w, dx, dy) {
     if (!gridOn()) return false;
-    const g = grid();
+    const g = gridForPlan(grid());
     const list = getList();
-    const plan = stepMove(g, list, w, dx, dy);
+    const dList = displayListOf(list);
+    const dw = dList.find((x) => x.id === w.id) || w;
+    const plan = stepMove(g, dList, dw, dx, dy);
     if (!plan) return false;
     const label = w.data.title || WIDGET_TYPES[w.type]?.name || 'widget';
     const before = new Map([...mounted].map(([id, el]) => [id, el.getBoundingClientRect()]));
-    commitPlan(g, list, plan, label);
+    commitPlan(g, list, plan, label, w.id);
     for (const [id, prev] of before) {
       const el = mounted.get(id);
       if (el) settle(el, prev);
@@ -2234,9 +2318,10 @@ export function createWidgetLayer({ layer, getList, save, getBounds, getSettings
   }
 
   function settle(el, from) {
+    const z = uiZoom();
     const to = el.getBoundingClientRect();
-    const dx = from.left - to.left;
-    const dy = from.top - to.top;
+    const dx = (from.left - to.left) / z;
+    const dy = (from.top - to.top) / z;
     if (Math.abs(dx) < 1.5 && Math.abs(dy) < 1.5) return;
     el.style.transition = 'none';
     el.style.transform = `translate(${dx}px, ${dy}px) scale(1.028)`;
@@ -2259,18 +2344,21 @@ export function createWidgetLayer({ layer, getList, save, getBounds, getSettings
   function startMove(el, w, e, { picked = false, onCancel = null } = {}) {
     if (activeInteraction) return;
     activeInteraction = 'drag';
+    const z = uiZoom();
     const r = el.getBoundingClientRect();
-    const dx = e.clientX - r.left;
-    const dy = e.clientY - r.top;
+    const rw = r.width / z, rh = r.height / z;
+    const rl = r.left / z, rt = r.top / z;
+    const dx = e.clientX / z - rl;
+    const dy = e.clientY / z - rt;
     // Track the pointer on the whole window: lifting the widget onto the layer
     // (below) would cancel pointer capture, and a fast mouse would leave it behind.
     const pid = e.pointerId;
     el.classList.remove('settling');
     el.style.transform = '';
     el.classList.add('dragging');
-    el.style.width = r.width + 'px';
-    el.style.left = r.left + 'px';
-    el.style.top = r.top + 'px';
+    el.style.width = rw + 'px';
+    el.style.left = rl + 'px';
+    el.style.top = rt + 'px';
     layer.append(el); // above the other widgets while it moves
     // Picked up by holding: a little pop, so you can tell it's in your hand before you move.
     if (picked && !matchMedia('(prefers-reduced-motion: reduce)').matches) {
@@ -2282,10 +2370,11 @@ export function createWidgetLayer({ layer, getList, save, getBounds, getSettings
       navigator.vibrate?.(8);
     }
     const snapping = gridOn();
-    let g = grid();
+    let g = gridForPlan(grid());
     const list = getList();
     const byId = new Map(list.map((it) => [it.id, it]));
-    const [cw, ch] = cellsOf(w);
+    const dPos0 = lastLayout.positions.get(w.id);
+    const [cw, ch] = dPos0 ? [dPos0.cw, dPos0.rh] : cellsOf(w);
     const label = w.data.title || WIDGET_TYPES[w.type]?.name || 'widget';
     announce(`Picked up ${label}`);
 
@@ -2313,9 +2402,10 @@ export function createWidgetLayer({ layer, getList, save, getBounds, getSettings
       for (const [id, node] of mounted) {
         if (id === w.id) continue;
         const item = byId.get(id);
+        const curPos = lastLayout.positions.get(id) || (item && item.gx != null && item.gy != null ? { gx: item.gx, gy: item.gy } : null);
         const next = plan?.displaced?.get(id);
-        if (next && item && item.gx != null && item.gy != null) {
-          const from = cellPx(g, { x: item.gx, y: item.gy });
+        if (next && curPos) {
+          const from = cellPx(g, { x: curPos.gx, y: curPos.gy });
           const to = cellPx(g, next);
           node.classList.add('w-displaced');
           node.style.transform = `translate(${to.x - from.x}px, ${to.y - from.y}px)`;
@@ -2327,17 +2417,20 @@ export function createWidgetLayer({ layer, getList, save, getBounds, getSettings
     };
 
     const updateTarget = (refreshGrid = false) => {
-      const p = clampTo(lastClientX - dx, lastClientY - dy, r.width, r.height);
+      const lx = lastClientX / z, ly = lastClientY / z;
+      const p = clampTo(lx - dx, ly - dy, rw, rh);
       el.style.left = p.x + 'px';
       el.style.top = p.y + 'px';
       if (!snapping) return;
-      if (refreshGrid) g = grid();
+      if (refreshGrid) g = gridForPlan(grid());
       const rawX = Math.round((p.x - g.left) / g.pitch);
       const rawY = Math.round((p.y - g.top) / g.pitchY);
-      const plan = planMove(g, list, w, rawX, rawY);
+      const dList = displayListOf(list);
+      const dw = dList.find((x) => x.id === w.id) || w;
+      const plan = planMove(g, dList, dw, rawX, rawY);
       activePlan = plan;
-      cellsEl.style.setProperty('--mx', lastClientX - g.left + 'px');
-      cellsEl.style.setProperty('--my', lastClientY - g.top + 'px');
+      cellsEl.style.setProperty('--mx', lx - g.left + 'px');
+      cellsEl.style.setProperty('--my', ly - g.top + 'px');
       slot.classList.toggle('on', !!plan);
       if (plan) {
         const at = cellPx(g, { x: plan.target.gx, y: plan.target.gy });
@@ -2353,8 +2446,8 @@ export function createWidgetLayer({ layer, getList, save, getBounds, getSettings
       if (ended || !snapping || view.maxX <= 0) return;
       const edge = 48;
       let delta = 0;
-      if (lastClientX < view.left + edge && scrollX > 0) delta = -10;
-      else if (lastClientX > view.right - edge && scrollX < view.maxX) delta = 10;
+      if (lastClientX / z < view.left + edge && scrollX > 0) delta = -10;
+      else if (lastClientX / z > view.right - edge && scrollX < view.maxX) delta = 10;
       if (!delta) return;
       scrollTo(scrollX + delta);
       updateTarget(true);
@@ -2416,7 +2509,7 @@ export function createWidgetLayer({ layer, getList, save, getBounds, getSettings
         render();
         settle(el, from);
       } else if (plan) {
-        commitPlan(g, list, plan, label);
+        commitPlan(g, list, plan, label, w.id);
         settle(el, from);
         for (const id of plan.displaced.keys()) {
           const node = mounted.get(id);
@@ -2473,10 +2566,12 @@ export function createWidgetLayer({ layer, getList, save, getBounds, getSettings
   function resizeByStep(w, dw, dh) {
     const c = getResizeConstraints(w.type, w);
     if (!c.resizable) return { ok: false, reason: c.reason || 'Fixed size' };
-    const g = grid();
+    const g = gridForPlan(grid());
     const list = getList();
+    const dList = displayListOf(list);
+    const dwItem = dList.find((x) => x.id === w.id) || w;
     const allowed = sizesOf(w.type).map(([id]) => id);
-    const plan = stepResize(g, list, w, dw, dh, { allowedSizes: allowed });
+    const plan = stepResize(g, dList, dwItem, dw, dh, { allowedSizes: allowed });
     if (!plan) return { ok: false, reason: 'Can’t resize further in that direction' };
     if (!folderAllowsSize(w, plan.cw, plan.rh)) {
       return { ok: false, reason: `Folder holds ${(w.data.ids || []).length} apps` };
@@ -2541,19 +2636,23 @@ export function createWidgetLayer({ layer, getList, save, getBounds, getSettings
   function startResize(el, handle, w, e) {
     if (activeInteraction) return;
     activeInteraction = 'resize';
+    const z = uiZoom();
     const pid = e.pointerId;
     const x0 = e.clientX;
     const y0 = e.clientY;
     const startRect = el.getBoundingClientRect();
-    const startW = startRect.width;
-    const startH = startRect.height;
-    const g = grid();
+    const startW = startRect.width / z;
+    const startH = startRect.height / z;
+    const g = gridForPlan(grid());
     const list = getList();
+    const dList = displayListOf(list);
+    const dwItem = dList.find((x) => x.id === w.id) || w;
     const c = getResizeConstraints(w.type, w);
     const allowed = sizesOf(w.type).map(([id]) => id);
     const label = w.data.title || WIDGET_TYPES[w.type]?.name || 'widget';
-    const gx = w.gx ?? 0;
-    const gy = w.gy ?? 0;
+    const dPos0 = lastLayout.positions.get(w.id);
+    const gx = dPos0 ? dPos0.gx : (w.gx ?? 0);
+    const gy = dPos0 ? dPos0.gy : (w.gy ?? 0);
     const maxCols = Math.max(c.minW, Math.min(c.maxW, g.across - gx));
     const maxRows = Math.max(c.minH, Math.min(c.maxH, g.down - gy));
     const limits = { minW: c.minW, minH: c.minH, maxW: maxCols, maxH: maxRows };
@@ -2583,13 +2682,13 @@ export function createWidgetLayer({ layer, getList, save, getBounds, getSettings
     const paintFrame = () => {
       rafId = 0;
       if (ended) return;
-      const rawPxW = Math.max(minPxW, Math.min(maxPxW, startW + (lastX - x0)));
-      const rawPxH = Math.max(minPxH, Math.min(maxPxH, startH + (lastY - y0)));
+      const rawPxW = Math.max(minPxW, Math.min(maxPxW, startW + (lastX - x0) / z));
+      const rawPxH = Math.max(minPxH, Math.min(maxPxH, startH + (lastY - y0) / z));
       el.style.width = `${rawPxW}px`;
       el.style.height = `${rawPxH}px`;
       const snapped = snapResizeDims(rawPxW, rawPxH, g, limits);
       if (!snapped) return;
-      const plan = planResize(g, list, w, snapped.cw, snapped.rh, { allowedSizes: allowed });
+      const plan = planResize(g, dList, dwItem, snapped.cw, snapped.rh, { allowedSizes: allowed });
       const folderOk = folderAllowsSize(w, snapped.cw, snapped.rh);
       if (plan && folderOk) {
         activePlan = plan;
@@ -2605,8 +2704,8 @@ export function createWidgetLayer({ layer, getList, save, getBounds, getSettings
       slot.classList.toggle('is-blocked', !activePlan);
       el.classList.toggle('is-resize-blocked', !activePlan);
       el.dataset.resizeReadout = `${snapped.cw}×${snapped.rh}`;
-      cellsEl.style.setProperty('--mx', `${lastX - g.left}px`);
-      cellsEl.style.setProperty('--my', `${lastY - g.top}px`);
+      cellsEl.style.setProperty('--mx', `${lastX / z - g.left}px`);
+      cellsEl.style.setProperty('--my', `${lastY / z - g.top}px`);
     };
 
     const scheduleFrame = () => { if (!rafId) rafId = requestAnimationFrame(paintFrame); };
@@ -2658,11 +2757,11 @@ export function createWidgetLayer({ layer, getList, save, getBounds, getSettings
     const finish = () => {
       if (ended) return;
       // Ensure final snap matches exact pointer release coordinates
-      const rawPxW = Math.max(minPxW, Math.min(maxPxW, startW + (lastX - x0)));
-      const rawPxH = Math.max(minPxH, Math.min(maxPxH, startH + (lastY - y0)));
+      const rawPxW = Math.max(minPxW, Math.min(maxPxW, startW + (lastX - x0) / z));
+      const rawPxH = Math.max(minPxH, Math.min(maxPxH, startH + (lastY - y0) / z));
       const snapped = snapResizeDims(rawPxW, rawPxH, g, limits);
       const finalPlan = snapped && folderAllowsSize(w, snapped.cw, snapped.rh)
-        ? planResize(g, list, w, snapped.cw, snapped.rh, { allowedSizes: allowed })
+        ? planResize(g, dList, dwItem, snapped.cw, snapped.rh, { allowedSizes: allowed })
         : null;
       const reason = blockedReason;
       cleanup();
@@ -2737,9 +2836,10 @@ export function createWidgetLayer({ layer, getList, save, getBounds, getSettings
       + '<hr><button type="button" role="menuitem" data-act="remove" class="danger">Remove widget</button>';
     if (others.length === 1) ctxMenu.querySelector('[data-act="mode"]').textContent = `Move to ${others[0].name}`;
     ctxMenu.hidden = false;
-    const mw = ctxMenu.offsetWidth, mh = ctxMenu.offsetHeight;
-    ctxMenu.style.left = Math.min(e.clientX, innerWidth - mw - 8) + 'px';
-    ctxMenu.style.top = Math.max(8, Math.min(e.clientY, innerHeight - mh - 8)) + 'px';
+    const mz = zoomOf(ctxMenu);
+    const mw = ctxMenu.offsetWidth * mz, mh = ctxMenu.offsetHeight * mz;
+    ctxMenu.style.left = (Math.min(e.clientX, innerWidth - mw - 8) / mz) + 'px';
+    ctxMenu.style.top = (Math.max(8, Math.min(e.clientY, innerHeight - mh - 8)) / mz) + 'px';
     ctxMenu.querySelector('button').focus();
   });
   ctxMenu.addEventListener('click', (e) => {
@@ -2822,7 +2922,7 @@ export function createWidgetLayer({ layer, getList, save, getBounds, getSettings
     const list = getList();
     list.splice(list.indexOf(w), 1);
     const at = cellPx(g, p);
-    w.gx = p.x; w.gy = p.y; w.x = at.x / innerWidth; w.y = at.y / innerHeight;
+    w.gx = p.x; w.gy = p.y; w.x = at.x / vpW(); w.y = at.y / vpH();
     target.push(w);
     save(); render();
     if (w.type === 'folder') apps?.changed?.();
@@ -2844,7 +2944,7 @@ export function createWidgetLayer({ layer, getList, save, getBounds, getSettings
     const p = nearestSpot(g, takenBy(list), Math.max(0, visRight - cw), 0, cw, ch);
     if (!p) return showNoRoom();
     const at = cellPx(g, p);
-    w.gx = p.x; w.gy = p.y; w.x = at.x / innerWidth; w.y = at.y / innerHeight;
+    w.gx = p.x; w.gy = p.y; w.x = at.x / vpW(); w.y = at.y / vpH();
     list.push(w);
     save(); render();
     const el = mounted.get(w.id);

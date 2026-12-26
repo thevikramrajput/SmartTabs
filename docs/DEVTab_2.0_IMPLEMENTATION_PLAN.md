@@ -35,7 +35,8 @@ Each phase is independently testable and stops for approval before the next begi
 - **Risks:** YouTube SPA navigation (`yt-navigate-finish`) & ad video elements (`ad-showing` class) → ignore ads & videos < 60s, debounce saves, guard `chrome.runtime?.id`.
 - **Acceptance criteria:** Tracks real watched videos locally (never claims full Google account watch history); shows thumbnail/title/channel/%/resume `&t=`; supports single-item delete & Clear history; handles private/unavailable thumbnails; Netflix/Prime/Hotstar unaffected.
 
-### Phase 4 — Advanced Spotify Widget *(No new permissions — uses existing `identity`; requires user-provided Spotify Client ID)*
+### Phase 4 — Advanced Spotify Widget *(SUPERSEDED — see [PHASE4_SPOTIFY_IMPLEMENTATION_PLAN.md](./PHASE4_SPOTIFY_IMPLEMENTATION_PLAN.md))*
+> **SUPERSEDED:** Per-user Client ID, direct extension PKCE, and `docs/SPOTIFY_SETUP.md` have been replaced by the hosted Vercel + Supabase architecture (Phases 4.1–4.6).
 - **Dependencies:** None (benefits from Phase 2 resizing for `4x4` playlist browser).
 - **Affected files:** **New** `js/spotify-api.js`, **New** `js/spotify-widget.js`, `js/widgets.js` (register `spotify`, 16th type), `devtab.css`, `docs/SPOTIFY_SETUP.md`.
 - **Changes:**

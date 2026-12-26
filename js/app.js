@@ -20,8 +20,11 @@ import { applyTheme, watchSystemTheme, ACCENT_PRESETS, normalizeHex } from './th
 import { computeProductivityStats } from './productivity.js';
 import { moveDockAppToMode } from './dev-helpers.js';
 import {
-  AI_PROVIDERS, loadAiConfig, saveAiConfig, clearAiConfig,
-  clearAiHistory, isAiConfigured, validateAiEndpoint, sendAiRequest,
+  AI_PROVIDERS, AI_KEY_STORAGE_NOTICE,
+  loadAiProviders, upsertAiProvider, deleteAiProvider, setActiveAiProvider,
+  clearAiConfig, clearAiHistory, isAiConfigured, validateAiEndpoint,
+  makeProviderId, sanitizeCustomHeaders, discoverProviderModels, testProviderConnection,
+  sendAiRequest,
 } from './ai-service.js';
 import {
   FAVICON_STORAGE_KEY, DEFAULT_FAVICON_HREF, MAX_LOOK_PRESETS,
@@ -32,6 +35,12 @@ import {
   createLookPreset, applyLookPreset,
 } from './personalisation.js';
 import { computeKeepWatchingLayout } from './keep-watching-layout.js';
+import {
+  normalizeBackendUrl, getSpotifyConnectionInfo,
+  setSpotifyBackendUrl, connectSpotify, disconnectSpotify,
+  SPOTIFY_DASHBOARD_URL, SPOTIFY_STATUS_LABELS, getSpotifyRedirectUri,
+  getSpotifyAppConfig, saveSpotifyAppConfig, testSpotifyAppConfig, deleteSpotifyAppConfig,
+} from './spotify-api.js';
 
 // Built-in Notes app: a tile like any other, opening the notes overlay (newtab.html#notes).
 const NOTES_URL = new URL('newtab.html#notes', location.href).href;
@@ -74,6 +83,9 @@ const DEFAULT_SETTINGS = {
   aiCtxProjects: false,
   aiCtxNotes: false,
   aiCtxCalendar: false,
+  spotifyAutoRefresh: true, // Spotify: poll Now Playing while tab visible
+  spotifyShowRecent: true,  // Spotify: show Recently Played tab
+  spotifyDefaultTab: 'now', // 'now' | 'recent' | 'library' | 'search'
   weatherOn: false,        // off until you turn it on (it needs a location)
   weatherUnit: 'celsius',  // 'celsius' | 'fahrenheit'
   weatherLoc: null,        // null = not set yet, { auto: true } = my location, else a city { name, lat, lon }
@@ -430,7 +442,7 @@ function tick() {
     lastMinute = key;
     clockEl.textContent = `${hh}:${m}`;
     dateEl.textContent = now.toLocaleDateString(undefined, { weekday: 'long', day: 'numeric', month: 'long' });
-    document.title = 'DevTab';
+    document.title = 'New Tab';
     if (typeof fitTopbar === 'function') requestAnimationFrame(fitTopbar);
   }
   setTimeout(tick, 1000 - now.getMilliseconds() + 5);
@@ -551,15 +563,22 @@ let switching = false;
 let switchTurn = 0;
 let booted = false;   // no entrance animations on first paint
 
+/** Effective CSS zoom factor of an element (supports --page-scale: 0.9 default). */
+const zoomOf = (el) => {
+  const z = el ? parseFloat(getComputedStyle(el).zoom) : 1;
+  return Number.isFinite(z) && z > 0 ? z : 1;
+};
+
 /** Animate the bar from its old width to its new natural width (FLIP). */
 function glideDockWidth(fromW) {
   dock.style.width = '';
+  const z = zoomOf(dock);
   const toW = dock.getBoundingClientRect().width;
   if (Math.abs(toW - fromW) < 1) return;
-  dock.style.width = fromW + 'px';
+  dock.style.width = (fromW / z) + 'px';
   dock.getBoundingClientRect();     // commit the starting width
   dock.classList.add('gliding');
-  dock.style.width = toW + 'px';
+  dock.style.width = (toW / z) + 'px';
   clearTimeout(glideDockWidth.t);
   glideDockWidth.t = setTimeout(() => {
     dock.classList.remove('gliding');
@@ -846,8 +865,9 @@ function showTip(tile) {
   const r = tile.getBoundingClientRect();
   const wrap = tip.parentElement.getBoundingClientRect();
   const bar = dock.getBoundingClientRect();
-  tip.style.left = (r.left + r.width / 2 - wrap.left) + 'px';
-  tip.style.bottom = (wrap.bottom - bar.top + 12) + 'px';
+  const z = zoomOf(tip);
+  tip.style.left = ((r.left + r.width / 2 - wrap.left) / z) + 'px';
+  tip.style.bottom = ((wrap.bottom - bar.top) / z + 12) + 'px';
   tip.classList.add('show');
 }
 const hideTip = () => tip.classList.remove('show');
@@ -1556,6 +1576,7 @@ const ICON = {
   modes: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="7" width="18" height="10" rx="5"/><circle cx="16" cy="12" r="3" fill="currentColor"/></svg>',
   about: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round"><circle cx="12" cy="12" r="8.5"/><path d="M12 11v5"/><circle cx="12" cy="7.8" r=".6" fill="currentColor"/></svg>',
   ai: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3l1.9 5.3L19 10.2l-5.1 1.9L12 17.4l-1.9-5.3L5 10.2l5.1-1.9z"/><path d="M18.5 16.5l.8 2.2 2.2.8-2.2.8-.8 2.2-.8-2.2-2.2-.8 2.2-.8z"/></svg>',
+  spotify: '<svg viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><path d="M12 2a10 10 0 1 0 0 20 10 10 0 0 0 0-20zm4.6 14.4a.75.75 0 0 1-1.03.25c-2.82-1.72-6.37-2.11-10.55-1.15a.75.75 0 1 1-.33-1.46c4.58-1.05 8.5-.6 11.66 1.33.36.22.47.68.25 1.03zm1.47-3.27a.94.94 0 0 1-1.29.3c-3.23-1.99-8.15-2.56-11.97-1.4a.94.94 0 1 1-.55-1.8c4.36-1.32 9.78-.68 13.5 1.61.44.27.58.85.31 1.29zm.13-3.4c-3.87-2.3-10.26-2.51-13.95-1.39a1.12 1.12 0 1 1-.65-2.15c4.24-1.29 11.29-1.04 15.74 1.6a1.12 1.12 0 1 1-1.14 1.94z"/></svg>',
   data: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><ellipse cx="12" cy="6" rx="7" ry="2.8"/><path d="M5 6v6c0 1.5 3.1 2.8 7 2.8s7-1.3 7-2.8V6M5 12v6c0 1.5 3.1 2.8 7 2.8s7-1.3 7-2.8v-6"/></svg>',
 };
 const pct = (v) => `${v}%`;
@@ -1605,9 +1626,9 @@ function renderAccentPicker(el) {
 }
 
 const FAVICON_HINTS = {
-  default: 'Shows the official DevTab icon on the new tab.',
+  default: 'Shows the official SmartTabs icon on the new tab.',
   custom: 'Uses your uploaded PNG, ICO, SVG, JPG, or WebP icon (max 512 KB, stored locally on this device).',
-  browser: 'Removes DevTab’s favicon so your browser chooses its own fallback appearance.',
+  browser: 'Removes SmartTabs’s favicon so your browser chooses its own fallback appearance.',
 };
 
 function renderFaviconControl(el) {
@@ -1620,7 +1641,7 @@ function renderFaviconControl(el) {
     </div>
     <div class="fav-wrap">
       <div class="s-seg fav-seg" role="radiogroup" aria-label="New Tab Favicon">
-        <button type="button" role="radio" data-mode="default">DevTab Default</button>
+        <button type="button" role="radio" data-mode="default">SmartTabs Default</button>
         <button type="button" role="radio" data-mode="custom">Custom Icon</button>
         <button type="button" role="radio" data-mode="browser">Browser Default</button>
       </div>
@@ -1787,6 +1808,317 @@ function renderLookPresets(el) {
   draw();
 }
 
+let spotifyStatusCache = 'Spotify not configured';
+async function renderSpotifySettings(el) {
+  let step = 1;
+  let appMeta = null;
+  let showSecret = false;
+  let lastTestState = ''; // '' | 'valid' | 'invalid'
+
+  el.innerHTML = `
+    <div class="sps-wrap byosa-wrap">
+      <div class="sps-status-row">
+        <span class="sps-pill" data-state="not_configured"></span>
+        <span class="sps-acct"></span>
+      </div>
+
+      <div class="s-label">
+        <div class="s-title">SmartTabs Spotify Service URL</div>
+        <div class="s-hint">HTTPS backend used for encrypted storage, OAuth callback, and API proxying. Controls playback on an existing Spotify Connect device (SmartTabs does not stream audio).</div>
+      </div>
+      <div class="sps-row">
+        <input type="url" class="s-input sps-url" maxlength="160" placeholder="https://your-smarttabs-auth.vercel.app" aria-label="SmartTabs Spotify backend URL" autocomplete="off" spellcheck="false">
+        <button type="button" class="btn sm ghost sps-save">Save</button>
+      </div>
+
+      <nav class="byosa-steps" aria-label="Spotify setup steps">
+        <button type="button" class="byosa-step" data-step="1">1. Intro</button>
+        <button type="button" class="byosa-step" data-step="2">2. Guide</button>
+        <button type="button" class="byosa-step" data-step="3">3. Credentials</button>
+        <button type="button" class="byosa-step" data-step="4">4. Connect</button>
+      </nav>
+
+      <section class="byosa-pane" data-pane="1">
+        <h4 class="byosa-h">Bring Your Own Spotify App (BYOSA)</h4>
+        <p class="byosa-p">SmartTabs connects to Spotify using <strong>your own Spotify Developer application</strong>. You will need a Spotify account, create an app in the Spotify Developer Dashboard, copy its Client ID and Client Secret, and authorize your account.</p>
+        <ul class="byosa-list">
+          <li>Credentials are sent over HTTPS directly to your configured SmartTabs backend and encrypted server-side.</li>
+          <li>Your Client Secret is <strong>never</strong> stored in Chrome storage, local storage, backups, or extension logs.</li>
+          <li>Spotify Developer Dashboard and Personal-tier eligibility requirements still apply. BYOSA does not grant public distribution rights.</li>
+        </ul>
+        <div class="sps-acts">
+          <a class="btn sm ghost" href="${SPOTIFY_DASHBOARD_URL}" target="_blank" rel="noopener noreferrer">Open Spotify Dashboard ↗</a>
+          <button type="button" class="btn sm primary byosa-next" data-goto="2">Get started →</button>
+        </div>
+      </section>
+
+      <section class="byosa-pane" data-pane="2" hidden>
+        <h4 class="byosa-h">Create your Spotify Developer app</h4>
+        <ol class="byosa-ol">
+          <li>Sign in to the <strong>Spotify Developer Dashboard</strong>.</li>
+          <li>Click <strong>Create app</strong> and enter a name (e.g. “My SmartTabs”) and short description.</li>
+          <li>Open your new app and copy the <strong>Client ID</strong>.</li>
+          <li>Click <strong>View client secret</strong> and copy the <strong>Client Secret</strong>.</li>
+          <li>Open <strong>Settings</strong> in your Spotify app.</li>
+          <li>Paste the <strong>exact Redirect URI</strong> shown below (must match character-for-character).</li>
+          <li>Click <strong>Save</strong> in the Spotify Developer Dashboard.</li>
+          <li>Select <strong>Web API</strong> if prompted, then return to SmartTabs.</li>
+          <li>Continue to Step 3 to save and test your credentials.</li>
+        </ol>
+        <div class="byosa-uri-box">
+          <div class="byosa-uri-label">Exact OAuth Redirect URI</div>
+          <div class="sps-row">
+            <input type="text" class="s-input byosa-uri" readonly value="" aria-label="Exact Spotify OAuth Redirect URI">
+            <button type="button" class="btn sm ghost byosa-copy-uri">Copy</button>
+          </div>
+          <p class="s-hint byosa-uri-note"></p>
+        </div>
+        <div class="sps-acts">
+          <button type="button" class="btn sm ghost byosa-next" data-goto="1">← Back</button>
+          <button type="button" class="btn sm primary byosa-next" data-goto="3">Enter credentials →</button>
+        </div>
+      </section>
+
+      <section class="byosa-pane" data-pane="3" hidden>
+        <h4 class="byosa-h">Enter your Spotify app credentials</h4>
+        <div class="s-label"><div class="s-title">Spotify Client ID</div><div class="s-hint byosa-saved-cid"></div></div>
+        <input type="text" class="s-input byosa-cid" maxlength="32" placeholder="32-character hex Client ID" aria-label="Spotify Client ID" autocomplete="off" spellcheck="false">
+        <div class="s-label"><div class="s-title">Spotify Client Secret</div><div class="s-hint">Masked by default. Cleared immediately after submission and never displayed again.</div></div>
+        <div class="sps-row">
+          <input type="password" class="s-input byosa-secret" maxlength="128" placeholder="Paste Client Secret" aria-label="Spotify Client Secret" autocomplete="off" spellcheck="false">
+          <button type="button" class="btn sm ghost byosa-toggle-secret" aria-pressed="false">Show</button>
+        </div>
+        <div class="sps-acts">
+          <button type="button" class="btn sm primary byosa-save-creds">Save Configuration</button>
+          <button type="button" class="btn sm ghost byosa-test-creds">Test Configuration</button>
+          <button type="button" class="btn sm danger-ghost byosa-del-creds" hidden>Remove</button>
+        </div>
+        <div class="sps-acts">
+          <button type="button" class="btn sm ghost byosa-next" data-goto="2">← Back</button>
+          <button type="button" class="btn sm ghost byosa-next" data-goto="4">Continue to Connect →</button>
+        </div>
+      </section>
+
+      <section class="byosa-pane" data-pane="4" hidden>
+        <h4 class="byosa-h">Authorize Spotify</h4>
+        <p class="byosa-p byosa-conn-summary">Controls playback on an existing Spotify Connect device (desktop, web, or mobile). SmartTabs does not play audio inside the tab.</p>
+        <div class="sps-acts">
+          <button type="button" class="btn sm primary sps-connect">Connect Spotify</button>
+          <button type="button" class="btn sm ghost byosa-next" data-goto="3">Update Credentials</button>
+          <button type="button" class="btn sm danger-ghost sps-disconnect" hidden>Disconnect</button>
+        </div>
+        <div class="sps-acts">
+          <button type="button" class="btn sm ghost byosa-next" data-goto="3">← Back</button>
+        </div>
+      </section>
+
+      <p class="sps-msg" hidden></p>
+    </div>`;
+
+  const pill = el.querySelector('.sps-pill');
+  const acct = el.querySelector('.sps-acct');
+  const urlIn = el.querySelector('.sps-url');
+  const saveBtn = el.querySelector('.sps-save');
+  const uriIn = el.querySelector('.byosa-uri');
+  const uriNote = el.querySelector('.byosa-uri-note');
+  const copyUriBtn = el.querySelector('.byosa-copy-uri');
+  const cidIn = el.querySelector('.byosa-cid');
+  const savedCidEl = el.querySelector('.byosa-saved-cid');
+  const secretIn = el.querySelector('.byosa-secret');
+  const toggleSecretBtn = el.querySelector('.byosa-toggle-secret');
+  const saveCredsBtn = el.querySelector('.byosa-save-creds');
+  const testCredsBtn = el.querySelector('.byosa-test-creds');
+  const delCredsBtn = el.querySelector('.byosa-del-creds');
+  const connBtn = el.querySelector('.sps-connect');
+  const discBtn = el.querySelector('.sps-disconnect');
+  const msg = el.querySelector('.sps-msg');
+
+  const showMsg = (text, err = false) => {
+    msg.textContent = text;
+    msg.classList.toggle('is-err', err);
+    msg.hidden = !text;
+  };
+
+  const setStep = (n) => {
+    step = Math.max(1, Math.min(4, Number(n) || 1));
+    el.querySelectorAll('.byosa-pane').forEach((p) => { p.hidden = Number(p.dataset.pane) !== step; });
+    el.querySelectorAll('.byosa-step').forEach((b) => { b.classList.toggle('is-active', Number(b.dataset.step) === step); b.setAttribute('aria-current', Number(b.dataset.step) === step ? 'step' : 'false'); });
+  };
+
+  const syncUri = (backendUrl) => {
+    let uri = '';
+    try { uri = getSpotifyRedirectUri(backendUrl || ''); } catch { uri = ''; }
+    uriIn.value = uri || '';
+    uriIn.placeholder = uri ? '' : 'Save your HTTPS backend URL above to reveal your exact Redirect URI';
+    copyUriBtn.disabled = !uri;
+    uriNote.textContent = uri
+      ? 'Must match character-for-character in your Spotify Developer Dashboard settings.'
+      : 'No callback URL is shown until your SmartTabs HTTPS backend URL is saved.';
+  };
+
+  const sync = async ({ fetchMeta = false } = {}) => {
+    const info = await getSpotifyConnectionInfo();
+    if (document.activeElement !== urlIn) urlIn.value = info.backendUrl || '';
+    syncUri(info.backendUrl || '');
+
+    if (fetchMeta && info.backendUrl) {
+      try {
+        appMeta = await getSpotifyAppConfig();
+        if (appMeta?.validation_status === 'invalid') lastTestState = 'invalid';
+        else if (appMeta?.validation_status === 'valid') lastTestState = 'valid';
+      } catch (e) {
+        if (e?.code === 'backend_unavailable') lastTestState = 'backend_unavailable';
+        appMeta = null;
+      }
+    }
+
+    let derivedState = info.state;
+    if (!info.backendUrl) derivedState = 'not_configured';
+    else if (lastTestState === 'backend_unavailable') derivedState = 'backend_unavailable';
+    else if (lastTestState === 'invalid') derivedState = 'credentials_invalid';
+    else if (info.state !== 'connected' && info.state !== 'reconnect_required' && info.state !== 'identity_key_lost') {
+      derivedState = appMeta?.configured ? 'not_connected' : 'config_incomplete';
+    }
+
+    const label = SPOTIFY_STATUS_LABELS[derivedState] || info.label;
+    spotifyStatusCache = label;
+    pill.textContent = label;
+    pill.dataset.state = derivedState;
+
+    const who = [info.displayName, info.product ? info.product.toUpperCase() : ''].filter(Boolean).join(' · ');
+    acct.textContent = who;
+
+    savedCidEl.textContent = appMeta?.configured
+      ? `Saved app: ${appMeta.client_id_masked} (${appMeta.validation_status})`
+      : 'No Spotify app saved on the backend yet.';
+    testCredsBtn.disabled = !info.backendUrl || !appMeta?.configured;
+    delCredsBtn.hidden = !appMeta?.configured;
+    saveCredsBtn.disabled = !info.backendUrl;
+
+    const connected = info.state === 'connected';
+    connBtn.textContent = connected ? 'Reconnect' : (info.state === 'reconnect_required' ? 'Reconnect Spotify' : 'Connect Spotify');
+    connBtn.disabled = !info.backendUrl || info.state === 'identity_key_lost' || !appMeta?.configured || lastTestState === 'invalid';
+    discBtn.hidden = !connected && info.state !== 'reconnect_required';
+    if (info.error && !msg.textContent) showMsg(info.error, true);
+  };
+
+  el.querySelectorAll('.byosa-step').forEach((b) => b.addEventListener('click', () => setStep(b.dataset.step)));
+  el.querySelectorAll('.byosa-next').forEach((b) => b.addEventListener('click', () => setStep(b.dataset.goto)));
+
+  copyUriBtn.addEventListener('click', async () => {
+    if (!uriIn.value) return;
+    try {
+      await navigator.clipboard.writeText(uriIn.value);
+      showMsg('Redirect URI copied to clipboard.');
+    } catch {
+      uriIn.select();
+      showMsg('Select and copy the Redirect URI manually.');
+    }
+  });
+
+  toggleSecretBtn.addEventListener('click', () => {
+    showSecret = !showSecret;
+    secretIn.type = showSecret ? 'text' : 'password';
+    toggleSecretBtn.textContent = showSecret ? 'Hide' : 'Show';
+    toggleSecretBtn.setAttribute('aria-pressed', String(showSecret));
+  });
+
+  saveBtn.addEventListener('click', async () => {
+    showMsg('');
+    lastTestState = '';
+    try {
+      await setSpotifyBackendUrl(urlIn.value);
+      showMsg(urlIn.value.trim() ? 'Backend URL saved. Continue the setup wizard below.' : 'Backend URL cleared.');
+      await sync({ fetchMeta: Boolean(urlIn.value.trim()) });
+      settingsUI.refresh();
+    } catch (e) {
+      showMsg(e?.message || 'Invalid backend URL.', true);
+    }
+  });
+
+  saveCredsBtn.addEventListener('click', async () => {
+    showMsg('');
+    const cid = cidIn.value.trim();
+    const sec = secretIn.value.trim();
+    // Always wipe Client Secret from the DOM immediately after capturing for HTTPS submission
+    secretIn.value = '';
+    showSecret = false;
+    secretIn.type = 'password';
+    toggleSecretBtn.textContent = 'Show';
+    toggleSecretBtn.setAttribute('aria-pressed', 'false');
+    try {
+      appMeta = await saveSpotifyAppConfig({ clientId: cid, clientSecret: sec });
+      cidIn.value = '';
+      lastTestState = '';
+      showMsg('Credentials encrypted and saved on the backend. Run Test Configuration next.');
+      await sync();
+      settingsUI.refresh();
+    } catch (e) {
+      showMsg(e?.message || 'Could not save Spotify credentials.', true);
+    }
+  });
+
+  testCredsBtn.addEventListener('click', async () => {
+    showMsg('');
+    testCredsBtn.disabled = true;
+    try {
+      const res = await testSpotifyAppConfig();
+      lastTestState = res.valid ? 'valid' : 'invalid';
+      if (appMeta) appMeta.validation_status = res.validation_status;
+      showMsg(res.message, !res.valid);
+      await sync();
+      settingsUI.refresh();
+    } catch (e) {
+      showMsg(e?.message || 'Could not validate Spotify credentials.', true);
+    } finally {
+      testCredsBtn.disabled = !appMeta?.configured;
+    }
+  });
+
+  delCredsBtn.addEventListener('click', async () => {
+    if (!(await uiConfirm({ title: 'Remove saved Spotify app?', message: 'Deletes your encrypted Client ID and Secret from the backend. Other SmartTabs users and data are unaffected.', confirmLabel: 'Remove', danger: true }))) return;
+    showMsg('');
+    try {
+      await deleteSpotifyAppConfig();
+      appMeta = null;
+      lastTestState = '';
+      showMsg('Saved Spotify app configuration removed.');
+      await sync();
+      settingsUI.refresh();
+    } catch (e) {
+      showMsg(e?.message || 'Could not remove credentials.', true);
+    }
+  });
+
+  connBtn.addEventListener('click', async () => {
+    showMsg('');
+    connBtn.disabled = true;
+    pill.textContent = SPOTIFY_STATUS_LABELS.oauth_pending;
+    pill.dataset.state = 'oauth_pending';
+    try {
+      const normalized = urlIn.value.trim() ? normalizeBackendUrl(urlIn.value) : '';
+      await connectSpotify(normalized);
+      showMsg('Spotify connected. Add the Spotify widget via + → Widgets.');
+    } catch (e) {
+      showMsg(e?.message || 'Spotify authorization failed.', true);
+    } finally {
+      await sync();
+      settingsUI.refresh();
+    }
+  });
+
+  discBtn.addEventListener('click', async () => {
+    if (!(await uiConfirm({ title: 'Disconnect Spotify?', message: 'Disconnects your Spotify session and clears cached data from this browser. Your installation identity and other SmartTabs data remain untouched.', confirmLabel: 'Disconnect', danger: true }))) return;
+    await disconnectSpotify({ keepBackendUrl: true });
+    showMsg('Spotify disconnected.');
+    await sync();
+    settingsUI.refresh();
+  });
+
+  setStep(1);
+  await sync({ fetchMeta: false });
+}
+
 const SETTINGS = [
   {
     id: 'appearance',
@@ -1809,7 +2141,7 @@ const SETTINGS = [
         buttons: [{
           label: 'Reset appearance',
           onClick: async () => {
-            if (!(await uiConfirm({ title: 'Reset appearance?', message: 'Theme, accent colour and New Tab favicon return to DevTab defaults. Your tasks, notes, projects, widgets and apps are not affected.', confirmLabel: 'Reset appearance' }))) return;
+            if (!(await uiConfirm({ title: 'Reset appearance?', message: 'Theme, accent colour and New Tab favicon return to SmartTabs defaults. Your tasks, notes, projects, widgets and apps are not affected.', confirmLabel: 'Reset appearance' }))) return;
             resetSettingsKeys(state.settings, DEFAULT_SETTINGS, APPEARANCE_RESET_KEYS);
             save();
             applyTheme(state.settings);
@@ -2131,6 +2463,49 @@ const SETTINGS = [
     ],
   },
   {
+    id: 'spotify',
+    title: 'Spotify',
+    icon: ICON.spotify,
+    summary: () => spotifyStatusCache,
+    items: [
+      {
+        type: 'custom',
+        render: renderSpotifySettings,
+        refresh: (el) => { if (!el.contains(document.activeElement)) renderSpotifySettings(el); },
+      },
+      {
+        type: 'toggle', key: 'spotifyShowRecent', label: 'Show Recently Played tab',
+        hint: 'Display the Recent tab inside the Spotify widget.',
+      },
+      {
+        type: 'toggle', key: 'spotifyAutoRefresh', label: 'Auto-refresh playback',
+        hint: 'Polls active Spotify Connect playback every 10s while this tab is visible.',
+      },
+      {
+        type: 'segment', key: 'spotifyDefaultTab', label: 'Default widget tab',
+        options: [
+          { value: 'now', label: 'Now' },
+          { value: 'recent', label: 'Recent' },
+          { value: 'library', label: 'Library' },
+          { value: 'search', label: 'Search' },
+        ],
+      },
+      {
+        type: 'buttons', label: 'Clear Spotify session',
+        hint: 'Disconnects and clears the SmartTabs session, backend URL and cached Spotify data from this device (excluded from backups). See docs/PHASE4_BACKEND_SETUP.md.',
+        buttons: [{
+          label: 'Disconnect & clear', kind: 'danger',
+          onClick: async () => {
+            if (!(await uiConfirm({ title: 'Clear Spotify session?', message: 'Disconnects your Spotify session and removes the backend URL and cache from this browser.', confirmLabel: 'Clear data', danger: true }))) return;
+            await disconnectSpotify({ keepBackendUrl: false });
+            spotifyStatusCache = 'Backend URL missing';
+            settingsUI.refresh();
+          },
+        }],
+      },
+    ],
+  },
+  {
     id: 'ai',
     title: 'AI',
     icon: ICON.ai,
@@ -2197,7 +2572,7 @@ const SETTINGS = [
     id: 'about',
     title: 'About',
     icon: ICON.about,
-    summary: () => `DevTab ${appVersion}${UPDATES_CONFIGURED && updateFound ? ` · ${updateFound.version} is out` : ''}`,
+    summary: () => `SmartTabs ${appVersion}${UPDATES_CONFIGURED && updateFound ? ` · ${updateFound.version} is out` : ''}`,
     items: [
       {
         type: 'toggle', key: 'updateCheck', label: 'Tell me about new versions',
@@ -2207,14 +2582,14 @@ const SETTINGS = [
       },
       {
         type: 'buttons', label: 'Updates',
-        hint: () => (UPDATES_CONFIGURED ? updateHint : 'Automatic update checks are disabled until a DevTab release repository is configured.'),
+        hint: () => (UPDATES_CONFIGURED ? updateHint : 'Automatic update checks are disabled until a SmartTabs release repository is configured.'),
         when: () => UPDATES_CONFIGURED,
         buttons: [
           { label: 'Check now', onClick: async () => {
             updateHint = 'Checking…'; settingsUI.refresh();
             try {
               updateFound = await checkForUpdate({ force: true, ignoreDismissed: true });
-              updateHint = updateFound ? `DevTab ${updateFound.version} is out` : `You have the latest version (${appVersion})`;
+              updateHint = updateFound ? `SmartTabs ${updateFound.version} is out` : `You have the latest version (${appVersion})`;
               if (updateFound) showUpdate({ again: true });
             } catch { updateHint = 'Couldn’t reach GitHub. Try again later.'; }
             settingsUI.refresh();
@@ -2224,7 +2599,7 @@ const SETTINGS = [
       },
       {
         type: 'buttons', label: 'Install here', when: () => canUpdateInPlace(),
-        hint: () => (updateFolder ? `Updates install into your “${updateFolder}” folder. Update now installs the latest version from GitHub.` : 'Update now installs the latest version from GitHub. The first time, it asks for the folder DevTab is installed in.'),
+        hint: () => (updateFolder ? `Updates install into your “${updateFolder}” folder. Update now installs the latest version from GitHub.` : 'Update now installs the latest version from GitHub. The first time, it asks for the folder SmartTabs is installed in.'),
         buttons: [
           { label: 'Update now', kind: 'primary', onClick: async () => {
             try { updateFound = await checkForUpdate({ force: true, ignoreDismissed: true }); } catch { updateFound = null; }
@@ -2271,46 +2646,71 @@ async function resetClock() {
   save(); widgets.reset(); settingsUI.refresh();
 }
 
-async function exportBackup() {
-  const all = await store.getAll();
-  // Strict privacy-safe allowlist matching checkBackup(): excludes auth tokens/credentials,
-  // wx:coords, wx:cache, watch:* history, broken:state, popicons, updater keys, and caches.
-  const out = {};
-  if (all.state && typeof all.state === 'object') {
-    const cleanState = {
-      ...all.state,
-      profiles: (all.state.profiles || []).map((p) => ({
+function stripSensitiveStateFields(rawState) {
+  if (!rawState || typeof rawState !== 'object' || Array.isArray(rawState)) return rawState;
+  if (!Array.isArray(rawState.profiles)) return rawState;
+  return {
+    ...rawState,
+    profiles: rawState.profiles.map((p) => {
+      if (!p || typeof p !== 'object' || !Array.isArray(p.widgets)) return p;
+      return {
         ...p,
-        widgets: (p.widgets || []).map((w) => {
-          // Calendar secret ICS URL stays on this computer only.
-          if (w?.type === 'agenda' && w.data?.url) {
+        widgets: p.widgets.map((w) => {
+          // Calendar secret ICS URL stays on this computer only (strip even if empty/null/non-string).
+          if (w?.type === 'agenda' && w.data && typeof w.data === 'object' && !Array.isArray(w.data) && Object.hasOwn(w.data, 'url')) {
             const data = { ...w.data };
             delete data.url;
             return { ...w, data };
           }
           return w;
         }),
-      })),
-    };
-    out.state = cleanState;
+      };
+    }),
+  };
+}
+
+/**
+ * Shared strict privacy-safe allowlist for both normal backup export and crash recovery export.
+ * Excludes opaque Spotify session credentials, legacy Spotify auth keys, tokens, credentials,
+ * AI config/keys, installation identity/private-key material, wx:coords, wx:cache, watch:* history,
+ * popicons, updater keys, and any unknown future storage keys.
+ */
+function buildSafeExportData(all, { includeBrokenState = false } = {}) {
+  const src = all && typeof all === 'object' ? all : {};
+  const out = {};
+  if (includeBrokenState) {
+    if (Object.hasOwn(src, 'state') && src.state !== undefined) {
+      out.state = stripSensitiveStateFields(src.state);
+    }
+    if (Object.hasOwn(src, 'broken:state') && src['broken:state'] !== undefined) {
+      out['broken:state'] = stripSensitiveStateFields(src['broken:state']);
+    }
+  } else if (src.state && typeof src.state === 'object' && !Array.isArray(src.state)) {
+    out.state = stripSensitiveStateFields(src.state);
   }
-  if (all.notes && typeof all.notes === 'object') out.notes = all.notes;
-  for (const [k, v] of Object.entries(all)) {
+  if (src.notes && typeof src.notes === 'object' && !Array.isArray(src.notes)) out.notes = src.notes;
+  for (const [k, v] of Object.entries(src)) {
     if (/^icon:[\w-]{1,60}$/.test(k) && typeof v === 'string' && v.startsWith('data:image/') && v.length < 3e6) {
       out[k] = v;
     }
   }
-  const blob = new Blob([JSON.stringify({ devTab: 1, ...out }, null, 1)], { type: 'application/json' });
+  return out;
+}
+
+async function exportBackup() {
+  const all = await store.getAll();
+  const out = buildSafeExportData(all);
+  const blob = new Blob([JSON.stringify({ smartTabs: 1, devTab: 1, ...out }, null, 1)], { type: 'application/json' });
   const a = document.createElement('a');
   a.href = URL.createObjectURL(blob);
-  a.download = 'devtab-backup.json';
+  a.download = 'smarttabs-backup.json';
   a.click();
   setTimeout(() => URL.revokeObjectURL(a.href), 2000);
 }
 async function resetEverything() {
   if (!(await uiConfirm({
     title: 'Reset everything?',
-    message: 'DevTab goes back to brand new. Apps, modes, widgets, notes, wallpapers and settings are removed. This can’t be undone.',
+    message: 'SmartTabs goes back to brand new. Apps, modes, widgets, notes, wallpapers and settings are removed. This can’t be undone.',
     confirmLabel: 'Reset everything',
     danger: true,
   }))) return;
@@ -3044,11 +3444,12 @@ function updateContinueEdges() {
   continueEl.classList.toggle('overflow-r', canScroll && continueRow.scrollLeft < max - 4);
   // Fade the cards that cross a scrollable edge (see .watch-card.at-edge in styles.css).
   const row = continueRow.getBoundingClientRect();
+  const cz = zoomOf(continueRow);
   const fl = canScroll && continueRow.scrollLeft > 4, fr = canScroll && continueRow.scrollLeft < max - 4;
   for (const card of continueRow.children) {
     const r = card.getBoundingClientRect();
-    const a = fl ? row.left - r.left : -9999, b = fr ? row.right - r.left : 9999;
-    const edge = (fl || fr) && (a > -72 || b < r.width + 72);
+    const a = fl ? (row.left - r.left) / cz : -9999, b = fr ? (row.right - r.left) / cz : 9999;
+    const edge = (fl || fr) && (a > -72 || b < r.width / cz + 72);
     card.classList.toggle('at-edge', edge);
     if (edge) { card.style.setProperty('--fa', a + 'px'); card.style.setProperty('--fb', b + 'px'); }
   }
@@ -3121,12 +3522,15 @@ async function renderContinue() {
   setTimeout(updateContinueEdges, 450); // after the cards' entrance animation
 }
 
+function watchShelfHeight() {
+  if (continueEl.hidden) return 0;
+  const cs = getComputedStyle(continueEl);
+  const localH = continueEl.offsetHeight + (parseFloat(cs.marginTop) || 0) + (parseFloat(cs.marginBottom) || 0);
+  return localH * zoomOf(continueEl);
+}
+
 function dockTopWithoutWatch() {
-  if (continueEl.hidden) return dockStack.getBoundingClientRect().top;
-  continueEl.hidden = true;
-  const top = dockStack.getBoundingClientRect().top;
-  continueEl.hidden = false;
-  return top;
+  return dockStack.getBoundingClientRect().top + watchShelfHeight();
 }
 
 // Would the widgets still fit with Keep watching showing? Measured by showing a stand-in card for
@@ -3150,7 +3554,8 @@ function watchCard(svc, rec) {
   const card = document.createElement('a');
   card.className = 'watch-card';
   card.dataset.key = svc.id;
-  card.href = rec.url;
+  const safeHref = /^https?:\/\//i.test(String(rec.url || '')) ? rec.url : '#';
+  card.href = safeHref;
   card.title = `Continue ${rec.title}${episodeLabel(rec) ? ' — ' + episodeLabel(rec) : ''}${rec.episodeTitle ? ': ' + rec.episodeTitle : ''}`;
 
   const thumb = document.createElement('div');
@@ -3260,10 +3665,37 @@ const aiHostCtx = () => ({
   openAiSettings: () => { openSettings(); settingsUI.select?.('ai'); },
 });
 
-// Lazy-loaded on demand so AI has ZERO startup cost when disabled.
-async function launchAiAssistant(opts = {}) {
-  const mod = await import('./ai-assistant.js');
-  await mod.openAiAssistant(aiHostCtx(), opts);
+// Redirect New Tab AI trigger & /ai commands strictly to the Native Chrome Side Panel (no duplicate drawer).
+function launchAiAssistant(opts = {}) {
+  const promptText = typeof opts.prompt === 'string' && opts.prompt.trim()
+    ? opts.prompt.trim()
+    : (opts.localCommand === 'overdue'
+      ? 'List my overdue To-do tasks.'
+      : opts.localCommand === 'tasks'
+        ? 'List my active To-do tasks.'
+        : opts.localCommand === 'projects'
+          ? 'Summarize my SmartTabs projects.'
+          : opts.draftTask
+            ? `Create a To-do task titled "${opts.draftTask}" (ask for approval before saving).`
+            : '');
+  try {
+    chrome?.runtime?.sendMessage?.({
+      type: 'open-sidepanel',
+      ...(promptText ? { prompt: promptText, autoSend: Boolean(opts.autoSend) } : {}),
+    }, () => {
+      if (chrome.runtime.lastError) {
+        uiAlert({
+          title: 'Open SmartTabs AI Side Panel',
+          message: 'Click the SmartTabs icon in the Chrome toolbar to open the native Side Panel AI assistant.',
+        });
+      }
+    });
+  } catch {
+    uiAlert({
+      title: 'Open SmartTabs AI Side Panel',
+      message: 'Click the SmartTabs icon in the Chrome toolbar to open the native Side Panel AI assistant.',
+    });
+  }
 }
 
 function handleAiSearchCommand(cmd) {
@@ -3289,89 +3721,249 @@ document.addEventListener('keydown', (e) => {
 
 function renderAiProviderSettings(el) {
   el.innerHTML = '<div class="s-hint">Loading AI provider settings…</div>';
-  loadAiConfig().then((cfg) => {
+  loadAiProviders().then(({ providers, activeProviderId }) => {
     if (!el.isConnected) return;
-    el.innerHTML = `
-      <div class="ai-cfg-box">
-        <div class="ai-cfg-row">
-          <label class="ai-cfg-lab">Provider
-            <select class="s-select ai-prov">
-              ${Object.values(AI_PROVIDERS).map((p) => `<option value="${p.id}">${p.label}</option>`).join('')}
-            </select>
-          </label>
-          <label class="ai-cfg-lab">Model
-            <input type="text" class="s-input ai-model" maxlength="80" placeholder="Model name">
-          </label>
-        </div>
-        <label class="ai-cfg-lab ai-ep-wrap">Endpoint URL (HTTPS or http://localhost)
-          <input type="url" class="s-input ai-ep" placeholder="https://example.com/v1/chat/completions">
-        </label>
-        <label class="ai-cfg-lab">API key (optional for local endpoints)
-          <input type="password" class="s-input ai-key" autocomplete="off" placeholder="Stored locally only (excluded from backups)">
-        </label>
-        <p class="s-hint ai-cfg-status"></p>
-        <div class="ai-cfg-acts">
-          <button type="button" class="btn sm ghost ai-save-cfg">Save provider</button>
-          <button type="button" class="btn sm ghost ai-test-cfg">Test connection</button>
-          <span class="ai-usage"></span>
-        </div>
-      </div>`;
-    const prov = el.querySelector('.ai-prov');
-    const model = el.querySelector('.ai-model');
-    const epWrap = el.querySelector('.ai-ep-wrap');
-    const ep = el.querySelector('.ai-ep');
-    const key = el.querySelector('.ai-key');
-    const status = el.querySelector('.ai-cfg-status');
-    const usage = el.querySelector('.ai-usage');
+    let editId = activeProviderId || (providers[0]?.id ?? '');
+    let isNew = !providers.length;
+    let showKey = false;
 
-    prov.value = cfg.provider;
-    model.value = cfg.model;
-    ep.value = cfg.endpoint;
-    key.value = cfg.apiKey;
-    epWrap.hidden = cfg.provider !== 'custom';
-    usage.textContent = cfg.usageRequests ? `${cfg.usageRequests} req · ${cfg.usageTokens} tok` : '';
-    status.textContent = isAiConfigured(cfg) ? 'Configured locally. Never sent until you click Send.' : 'Not configured yet. Add a provider to enable live AI responses.';
-
-    prov.addEventListener('change', () => {
-      const spec = AI_PROVIDERS[prov.value];
-      epWrap.hidden = prov.value !== 'custom';
-      model.value = spec.defaultModel;
-      ep.value = spec.defaultEndpoint;
-    });
-    const collect = () => ({
-      ...cfg,
-      provider: prov.value,
-      model: model.value.trim(),
-      endpoint: prov.value === 'custom' ? ep.value.trim() : AI_PROVIDERS[prov.value].defaultEndpoint,
-      apiKey: key.value.trim(),
-    });
-    el.querySelector('.ai-save-cfg').addEventListener('click', async () => {
-      const next = collect();
-      if (next.provider === 'custom') {
-        const chk = validateAiEndpoint(next.endpoint);
-        if (!chk.ok) { status.textContent = chk.reason; status.classList.add('err'); return; }
+    const currentEditing = () => {
+      if (isNew) {
+        return { id: makeProviderId(), type: 'openai', label: 'OpenAI-compatible', endpoint: AI_PROVIDERS.openai.defaultEndpoint, model: AI_PROVIDERS.openai.defaultModel, apiKey: '', allowLocalNetwork: false, customHeaders: {} };
       }
-      await saveAiConfig(next);
-      status.classList.remove('err');
-      status.textContent = 'Provider settings saved locally.';
-    });
-    el.querySelector('.ai-test-cfg').addEventListener('click', async () => {
-      const next = collect();
-      status.classList.remove('err');
-      status.textContent = 'Testing connection…';
-      try {
-        const res = await sendAiRequest({
-          config: next,
-          messages: [{ role: 'user', text: 'Reply with the single word: OK' }],
-          timeoutMs: 12000,
+      return providers.find((p) => p.id === editId) || providers[0] || { id: makeProviderId(), type: 'openai', label: 'OpenAI-compatible', endpoint: AI_PROVIDERS.openai.defaultEndpoint, model: AI_PROVIDERS.openai.defaultModel, apiKey: '', allowLocalNetwork: false, customHeaders: {} };
+    };
+
+    const draw = (statusText = '', isErr = false) => {
+      const cur = currentEditing();
+      const preset = AI_PROVIDERS[cur.type] || AI_PROVIDERS.openai;
+      const escAttr = (s) => String(s ?? '').replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
+      const listHtml = providers.length
+        ? providers.map((p) => {
+            const activeMark = p.id === activeProviderId ? ' (Active)' : '';
+            const selCls = !isNew && p.id === cur.id ? ' is-selected' : '';
+            return `<button type="button" class="ai-prov-chip${selCls}" data-pid="${escAttr(p.id)}">${escAttr(p.label)}${activeMark}</button>`;
+          }).join('')
+        : '<span class="s-hint">No providers saved yet.</span>';
+
+      el.innerHTML = `
+        <div class="ai-cfg-box">
+          <div class="ai-warn" role="note">${AI_KEY_STORAGE_NOTICE}</div>
+          <div class="ai-prov-bar">
+            <div class="ai-prov-list">${listHtml}</div>
+            <div class="ai-prov-bar-acts">
+              <button type="button" class="btn sm ghost ai-add-prov">+ Add provider</button>
+              <button type="button" class="btn sm primary ai-open-sp">Open Side Panel</button>
+            </div>
+          </div>
+          <div class="ai-cfg-row">
+            <label class="ai-cfg-lab">Provider type
+              <select class="s-select ai-type">
+                ${Object.values(AI_PROVIDERS).map((p) => `<option value="${p.id}">${p.label}</option>`).join('')}
+              </select>
+            </label>
+            <label class="ai-cfg-lab">Display name
+              <input type="text" class="s-input ai-label" maxlength="60" placeholder="My provider">
+            </label>
+          </div>
+          <div class="ai-cfg-row">
+            <label class="ai-cfg-lab">Model identifier
+              <input type="text" class="s-input ai-model" maxlength="120" list="aiModelList" placeholder="Model name">
+              <datalist id="aiModelList"></datalist>
+            </label>
+            <div class="ai-cfg-lab">
+              <span>Model discovery</span>
+              <button type="button" class="btn sm ghost ai-discover-models">Load models</button>
+            </div>
+          </div>
+          <label class="ai-cfg-lab">Endpoint URL (HTTPS remote; http://localhost allowed for local)
+            <input type="url" class="s-input ai-ep" maxlength="300" placeholder="https://api.openai.com/v1">
+          </label>
+          <label class="ai-cfg-lab ai-lan-wrap">
+            <input type="checkbox" class="ai-lan"> Allow local-network HTTP (RFC1918 LAN IPs)
+          </label>
+          <label class="ai-cfg-lab">API key (optional for Ollama / LM Studio)
+            <div class="sps-row">
+              <input type="${showKey ? 'text' : 'password'}" class="s-input ai-key" autocomplete="off" spellcheck="false" placeholder="Stored locally only (excluded from backups)">
+              <button type="button" class="btn sm ghost ai-toggle-key">${showKey ? 'Hide' : 'Show'}</button>
+            </div>
+          </label>
+          <label class="ai-cfg-lab ai-hdr-wrap" ${cur.type === 'custom' ? '' : 'hidden'}>Optional custom headers (JSON object, safe headers only)
+            <input type="text" class="s-input ai-hdrs" autocomplete="off" spellcheck="false" placeholder='{"X-Custom-Header":"value"}'>
+          </label>
+          <div class="ai-freellm-wrap" ${cur.type === 'custom' ? '' : 'hidden'}>
+            <button type="button" class="btn sm ghost ai-fill-freellm">Quick-fill FreeLLMAPI (Local: localhost:3001/v1)</button>
+          </div>
+          <p class="s-hint ai-cfg-status${isErr ? ' err' : ''}"></p>
+          <div class="ai-cfg-acts">
+            <button type="button" class="btn sm primary ai-save-cfg">Save provider</button>
+            <button type="button" class="btn sm ghost ai-set-active" ${isNew || cur.id === activeProviderId ? 'hidden' : ''}>Set active</button>
+            <button type="button" class="btn sm ghost ai-test-cfg">Test connection</button>
+            <button type="button" class="btn sm danger-ghost ai-del-cfg" ${isNew ? 'hidden' : ''}>Delete</button>
+          </div>
+        </div>`;
+
+      const typeSel = el.querySelector('.ai-type');
+      const labelIn = el.querySelector('.ai-label');
+      const modelIn = el.querySelector('.ai-model');
+      const modelList = el.querySelector('#aiModelList');
+      const epIn = el.querySelector('.ai-ep');
+      const lanIn = el.querySelector('.ai-lan');
+      const keyIn = el.querySelector('.ai-key');
+      const hdrWrap = el.querySelector('.ai-hdr-wrap');
+      const freeLlmWrap = el.querySelector('.ai-freellm-wrap');
+      const hdrIn = el.querySelector('.ai-hdrs');
+      const status = el.querySelector('.ai-cfg-status');
+
+      typeSel.value = cur.type;
+      labelIn.value = cur.label;
+      modelIn.value = cur.model;
+      epIn.value = cur.endpoint;
+      lanIn.checked = Boolean(cur.allowLocalNetwork);
+      keyIn.value = cur.apiKey;
+      hdrIn.value = cur.customHeaders && Object.keys(cur.customHeaders).length ? JSON.stringify(cur.customHeaders) : '';
+      status.textContent = statusText || (isAiConfigured(cur) ? 'Configured locally. Never sent until you click Send.' : `Set endpoint${preset.needsKey ? ' and API key' : ''} to enable ${preset.label}.`);
+
+      el.querySelectorAll('.ai-prov-chip').forEach((chip) => {
+        chip.addEventListener('click', () => {
+          isNew = false;
+          editId = chip.dataset.pid;
+          showKey = false;
+          draw();
         });
-        await saveAiConfig({ ...next, usageRequests: (next.usageRequests || 0) + 1, usageTokens: (next.usageTokens || 0) + (res.tokens || 0) });
-        status.textContent = `Connected (${res.model}).`;
-      } catch (e) {
-        status.classList.add('err');
-        status.textContent = e?.message || 'Connection test failed.';
-      }
-    });
+      });
+
+      el.querySelector('.ai-add-prov').addEventListener('click', () => {
+        isNew = true;
+        showKey = false;
+        draw('New provider profile ready. Choose a type and click Save provider.');
+      });
+
+      el.querySelector('.ai-open-sp').addEventListener('click', () => {
+        try {
+          chrome?.runtime?.sendMessage?.({ type: 'open-sidepanel' }, () => {
+            if (chrome.runtime.lastError) {
+              status.textContent = 'Click the SmartTabs toolbar icon to open the Side Panel.';
+            }
+          });
+        } catch {
+          status.textContent = 'Click the SmartTabs toolbar icon to open the Side Panel.';
+        }
+      });
+
+      el.querySelector('.ai-toggle-key').addEventListener('click', () => {
+        showKey = !showKey;
+        keyIn.type = showKey ? 'text' : 'password';
+        el.querySelector('.ai-toggle-key').textContent = showKey ? 'Hide' : 'Show';
+      });
+
+      typeSel.addEventListener('change', () => {
+        const nextPreset = AI_PROVIDERS[typeSel.value] || AI_PROVIDERS.openai;
+        labelIn.value = nextPreset.label;
+        modelIn.value = nextPreset.defaultModel;
+        epIn.value = nextPreset.defaultEndpoint;
+        hdrWrap.hidden = typeSel.value !== 'custom';
+        if (freeLlmWrap) freeLlmWrap.hidden = typeSel.value !== 'custom';
+      });
+
+      el.querySelector('.ai-fill-freellm')?.addEventListener('click', () => {
+        typeSel.value = 'custom';
+        labelIn.value = 'FreeLLMAPI (Local)';
+        epIn.value = 'http://localhost:3001/v1';
+        if (!modelIn.value.trim()) modelIn.value = 'auto';
+        status.classList.remove('err');
+        status.textContent = 'Pre-filled FreeLLMAPI local endpoint (http://localhost:3001/v1). Click Save provider, then Load models.';
+      });
+
+      const collect = () => {
+        let customHeaders = {};
+        if (typeSel.value === 'custom' && hdrIn.value.trim()) {
+          try {
+            customHeaders = sanitizeCustomHeaders(JSON.parse(hdrIn.value));
+          } catch {
+            throw new Error('Custom headers must be a valid JSON object.');
+          }
+        }
+        return {
+          id: isNew ? makeProviderId() : cur.id,
+          type: typeSel.value,
+          label: labelIn.value.trim() || AI_PROVIDERS[typeSel.value].label,
+          model: modelIn.value.trim(),
+          endpoint: epIn.value.trim() || AI_PROVIDERS[typeSel.value].defaultEndpoint,
+          apiKey: keyIn.value.trim(),
+          allowLocalNetwork: lanIn.checked,
+          customHeaders,
+        };
+      };
+
+      el.querySelector('.ai-save-cfg').addEventListener('click', async () => {
+        try {
+          const next = collect();
+          const chk = validateAiEndpoint(next.endpoint, { allowLocalNetwork: next.allowLocalNetwork });
+          if (!chk.ok) { status.textContent = chk.reason; status.classList.add('err'); return; }
+          const saved = await upsertAiProvider(next, { setActive: isNew || next.id === activeProviderId });
+          providers = saved.providers;
+          activeProviderId = saved.activeProviderId;
+          editId = next.id;
+          isNew = false;
+          draw('Provider saved locally.');
+        } catch (e) {
+          status.textContent = e?.message || 'Could not save provider.';
+          status.classList.add('err');
+        }
+      });
+
+      el.querySelector('.ai-set-active').addEventListener('click', async () => {
+        if (isNew) return;
+        await setActiveAiProvider(cur.id);
+        activeProviderId = cur.id;
+        draw(`${cur.label} is now the active provider.`);
+      });
+
+      el.querySelector('.ai-del-cfg').addEventListener('click', async () => {
+        if (isNew) return;
+        if (!(await uiConfirm({ title: 'Delete AI provider?', message: `Removes "${cur.label}" and its local API key from Chrome storage.`, confirmLabel: 'Delete', danger: true }))) return;
+        const nextState = await deleteAiProvider(cur.id);
+        providers = nextState.providers;
+        activeProviderId = nextState.activeProviderId;
+        editId = activeProviderId || (providers[0]?.id ?? '');
+        isNew = !providers.length;
+        draw('Provider deleted.');
+      });
+
+      el.querySelector('.ai-discover-models').addEventListener('click', async () => {
+        status.classList.remove('err');
+        status.textContent = 'Checking available models…';
+        try {
+          const next = collect();
+          const models = await discoverProviderModels(next);
+          modelList.replaceChildren(...models.map((m) => { const o = document.createElement('option'); o.value = m; return o; }));
+          if (models.length && !modelIn.value.trim()) modelIn.value = models[0];
+          status.textContent = models.length ? `Found ${models.length} models.` : 'Connected, but no models were returned.';
+        } catch (e) {
+          status.classList.add('err');
+          status.textContent = e?.message || 'Could not list models.';
+        }
+      });
+
+      el.querySelector('.ai-test-cfg').addEventListener('click', async () => {
+        status.classList.remove('err');
+        status.textContent = 'Testing connection…';
+        try {
+          const next = collect();
+          const res = await testProviderConnection(next);
+          if (res.models?.length) {
+            modelList.replaceChildren(...res.models.map((m) => { const o = document.createElement('option'); o.value = m; return o; }));
+          }
+          status.textContent = res.message || 'Connection succeeded.';
+        } catch (e) {
+          status.classList.add('err');
+          status.textContent = e?.message || 'Connection test failed.';
+        }
+      });
+    };
+
+    draw();
   });
 }
 function applySearchOn() {
@@ -3386,7 +3978,8 @@ const widgetLayer = $('#widgetLayer');
 // Edge stacks stop just above the bar and the Keep watching cards.
 function updateWidgetBounds() {
   const top = dockStack.getBoundingClientRect().top;
-  widgetLayer.style.setProperty('--w-bottom', Math.max(120, innerHeight - top + 14) + 'px');
+  const wz = zoomOf(widgetLayer);
+  widgetLayer.style.setProperty('--w-bottom', Math.max(120, (innerHeight - top) / wz + 14) + 'px');
   if (state) widgets.render(); // the grid ends just above the bar
 }
 addEventListener('resize', updateWidgetBounds);
@@ -3414,11 +4007,10 @@ const widgets = createWidgetLayer({
     others: () => (modesOn() ? state.profiles.filter((p) => p.id !== state.activeProfile).map((p) => ({ id: p.id, name: p.name })) : []),
     listOf: (id) => { const p = state.profiles.find((x) => x.id === id); return p ? (p.widgets = p.widgets || []) : null; },
   },
-  // Imaginary rounded rectangle: under the mode switcher, above the Keep watching cards and bar.
-  // Left and right edges line up with the mode switcher and the night button.
-  // { noWatch: true } measures as if Keep watching were off (hidden for a moment in the same
-  // frame, so nothing flashes): the widget limit never counts its space.
-  getBounds: ({ noWatch = false } = {}) => {
+  // Imaginary rounded rectangle: under the mode switcher, above the search bar and app dock.
+  // Keep watching floats centered over the bottom rail and must NOT shrink this grid
+  // (shrinking bottom height scales cell width down too, pulling left/right widgets inward).
+  getBounds: () => {
     const topEl = $('#profiles').hidden ? $('#nightBtn') : $('#profiles');
     const right = $('#nightBtn').getBoundingClientRect().right || innerWidth - 16;
     const left = $('#profiles').hidden ? innerWidth - right : $('#profiles').getBoundingClientRect().left;
@@ -3426,7 +4018,7 @@ const widgets = createWidgetLayer({
       left,
       right,
       top: topEl.getBoundingClientRect().bottom + 14,
-      bottom: (noWatch ? dockTopWithoutWatch() : dockStack.getBoundingClientRect().top) - 14,
+      bottom: dockTopWithoutWatch() - 14,
     };
   },
 });
@@ -3462,7 +4054,7 @@ function hideUpdate() {
 const X_ICON = '<svg viewBox="0 0 24 24" width="12" height="12" aria-hidden="true"><path fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" d="M6 6l12 12M18 6L6 18"/></svg>';
 const NOTE_SUB = (inPlace) => (inPlace
   ? 'Installs in a few seconds. Your settings, notes and wallpapers stay.'
-  : 'Download it, unzip it over your DevTab folder, then press ↻ on the extensions page.');
+  : 'Download it, unzip it over your SmartTabs folder, then press ↻ on the extensions page.');
 
 /** The update card: DevTab's icon, the version change, a progress bar while it installs. */
 async function showUpdate({ again = false } = {}) {
@@ -3485,7 +4077,7 @@ async function showUpdate({ again = false } = {}) {
     <p class="upd-sub"></p>
     <div class="upd-bar" hidden><span></span></div>
     <div class="upd-btns">${inPlace ? '<button type="button" class="upd-btn primary wide" data-k="go">Update now</button>' : ''}<a class="upd-btn" target="_blank" rel="noopener" data-k="notes">What’s new</a><a class="upd-btn${inPlace ? '' : ' primary'}" target="_blank" rel="noopener" data-k="dl">Download</a></div>`;
-  el.querySelector('.upd-title').textContent = `DevTab ${rel.version}`;
+  el.querySelector('.upd-title').textContent = `SmartTabs ${rel.version}`;
   el.querySelector('.upd-ver').textContent = appVersion ? `You have ${appVersion}` : '';
   el.querySelector('.upd-sub').textContent = NOTE_SUB(inPlace);
   el.querySelector('[data-k="notes"]').href = rel.notes;
@@ -3498,8 +4090,8 @@ async function showUpdate({ again = false } = {}) {
 
 // Before the folder picker opens (first time only): say exactly which folder to choose.
 const askForFolder = () => uiConfirm({
-  title: 'Choose your DevTab folder',
-  message: 'Next, pick the folder DevTab is installed in: the one you chose with “Load unpacked”, with manifest.json inside. Then allow DevTab to edit it.\n\nNot sure where it is? Open chrome://extensions, click Details on DevTab and look at “Loaded from”.',
+  title: 'Choose your SmartTabs folder',
+  message: 'Next, pick the folder SmartTabs is installed in: the one you chose with “Load unpacked”, with manifest.json inside. Then allow SmartTabs to edit it.\n\nNot sure where it is? Open chrome://extensions, click Details on SmartTabs and look at “Loaded from”.',
   confirmLabel: 'Choose folder',
 });
 
@@ -3535,14 +4127,14 @@ async function sayUpdated() {
   el.className = 'upd-note upd-done';
   el.setAttribute('role', 'status');
   el.innerHTML = `<div class="upd-top"><img class="upd-logo" src="assets/icon48.png" alt=""><div class="upd-titles"><span class="upd-kicker upd-ok">Updated</span><b class="upd-title"></b><span class="upd-ver">Your settings, notes and wallpapers are all here.</span></div></div>`;
-  el.querySelector('.upd-title').textContent = `DevTab ${v}`;
+  el.querySelector('.upd-title').textContent = `SmartTabs ${v}`;
   document.body.append(el);
   requestAnimationFrame(() => requestAnimationFrame(() => el.classList.add('in')));
   setTimeout(() => { el.classList.remove('in'); setTimeout(() => el.remove(), 400); }, 5000);
 }
 
 async function boot() {
-  store.remove('watch:youtube'); // Keep watching no longer supports YouTube
+  store.remove('watch:youtube'); // Remove any leftover YouTube Keep Watching records safely
   store.remove('gacc:seen');     // the old Gmail-page account list (accounts now come from Gmail's feed)
   const got = await store.get('state');
   const firstNotes = !got.state?.notesAdded; // Notes was just added to the bar: keep that
@@ -3621,22 +4213,26 @@ async function boot() {
 // If DevTab can't start (saved data damaged in some unexpected way), show a way out instead of
 // a blank new tab: save a copy of what's there, or start fresh. Notes and wallpapers are kept.
 function showRecovery(err) {
-  note('DevTab could not start', err);
+  note('SmartTabs could not start', err);
   if (document.getElementById('btRecover')) return;
   const box = document.createElement('div');
   box.id = 'btRecover';
   box.className = 'bt-recover';
   box.innerHTML = `<div class="bt-recover-card" role="alertdialog" aria-labelledby="btRecoverTitle">
-      <h2 id="btRecoverTitle">DevTab couldn’t start</h2>
+      <h2 id="btRecoverTitle">SmartTabs couldn’t start</h2>
       <p>Your saved setup looks damaged. You can keep a copy of it, then start fresh. Your notes and wallpapers stay.</p>
       <div class="bt-recover-btns"><button type="button" data-k="save">Save a copy</button><button type="button" class="primary" data-k="fresh">Start fresh</button></div>
     </div>`;
   box.querySelector('[data-k="save"]').addEventListener('click', async () => {
     const all = await store.getAll().catch(() => ({}));
+    // EXT-AUD-02: Never dump raw storage — apply strict safe-export allowlist (excludes
+    // Spotify session/auth credentials, tokens, identity/key material, and ICS URLs).
+    const safe = buildSafeExportData(all, { includeBrokenState: true });
     const a = document.createElement('a');
-    a.href = URL.createObjectURL(new Blob([JSON.stringify(all, null, 1)], { type: 'application/json' }));
-    a.download = 'devtab-damaged-setup.json';
+    a.href = URL.createObjectURL(new Blob([JSON.stringify(safe, null, 1)], { type: 'application/json' }));
+    a.download = 'smarttabs-damaged-setup.json';
     a.click();
+    setTimeout(() => URL.revokeObjectURL(a.href), 2000);
   });
   box.querySelector('[data-k="fresh"]').addEventListener('click', async () => {
     const old = (await store.get('state').catch(() => ({}))).state;
@@ -3646,4 +4242,14 @@ function showRecovery(err) {
   document.body.append(box);
 }
 
-boot().catch(showRecovery);
+function openSettingsAiFromHash() {
+  if (location.hash === '#settings-ai') {
+    openSettings();
+    settingsUI?.select?.('ai');
+  }
+}
+addEventListener('hashchange', openSettingsAiFromHash);
+
+boot().then(() => {
+  openSettingsAiFromHash();
+}).catch(showRecovery);

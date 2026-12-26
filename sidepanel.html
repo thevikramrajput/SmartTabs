@@ -1,0 +1,177 @@
+<!doctype html>
+<html lang="en" data-theme="dark">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>SmartTabs AI</title>
+  <link rel="stylesheet" href="sidepanel.css">
+</head>
+<body>
+  <div class="sp-shell">
+    <header class="sp-header">
+      <div class="sp-brand">
+        <span class="sp-logo" aria-hidden="true">✦</span>
+        <div class="sp-brand-text">
+          <h1 class="sp-title">SmartTabs AI</h1>
+          <span class="sp-status" id="providerStatus" role="status" aria-live="polite">Loading…</span>
+        </div>
+      </div>
+      <div class="sp-header-acts">
+        <button type="button" class="sp-icon-btn" id="threadsBtn" title="Local conversations" aria-label="Local conversations" aria-expanded="false">☰</button>
+        <button type="button" class="sp-icon-btn" id="newChatBtn" title="New conversation" aria-label="New conversation">＋</button>
+        <button type="button" class="sp-icon-btn" id="clearChatBtn" title="Clear conversation" aria-label="Clear conversation">⌫</button>
+        <button type="button" class="sp-icon-btn" id="settingsBtn" title="AI provider settings" aria-label="AI provider settings">⚙</button>
+      </div>
+    </header>
+
+    <section class="sp-threads-panel" id="threadsPanel" hidden aria-label="Local conversation threads">
+      <div class="sp-threads-head">
+        <span>Recent local chats (backup-excluded)</span>
+        <button type="button" class="sp-link-btn" id="threadsCloseBtn">Close</button>
+      </div>
+      <div class="sp-threads-list" id="threadsList"></div>
+    </section>
+
+    <div class="sp-bar" id="providerBar">
+      <label class="sp-sr" for="providerSelect">Active provider</label>
+      <select id="providerSelect" class="sp-select" aria-label="Active AI provider"></select>
+      <label class="sp-sr" for="modelSelect">Active model</label>
+      <select id="modelSelect" class="sp-select sp-model-select" aria-label="Active model" hidden></select>
+      <span class="sp-model-badge" id="modelBadge" title="Active model"></span>
+    </div>
+
+    <div class="sp-ctx-bar" id="contextBar">
+      <div class="sp-ctx-btns">
+        <button type="button" class="sp-btn sp-btn-sm" id="pickTabsBtn" title="Select browser tabs to share read-only context">Attach tabs</button>
+        <button type="button" class="sp-btn sp-btn-sm" id="inspectPageBtn" title="Inspect visible interactive elements on the first attached tab" disabled>Inspect page</button>
+      </div>
+      <div class="sp-ctx-toggles">
+        <label class="sp-tool-toggle" title="Allow assistant to request allowlisted widget tools and safe browser actions (consequential actions always require one-time approval)">
+          <input type="checkbox" id="toolsToggle">
+          <span>Tools</span>
+        </label>
+        <label class="sp-tool-toggle" title="Opt-in bounded multi-step Plan -> Execute -> Recover mode (max 6 steps / 10 calls)">
+          <input type="checkbox" id="agentModeToggle">
+          <span>Agent</span>
+        </label>
+      </div>
+    </div>
+
+    <div class="sp-tabs-bar" id="sharedTabsBar" hidden aria-label="Shared browser tabs">
+      <div class="sp-tabs-list" id="sharedTabsList"></div>
+      <button type="button" class="sp-link-btn" id="clearTabsBtn">Clear all</button>
+    </div>
+
+    <section class="sp-inspect-panel" id="pageInspectPanel" hidden aria-label="Page inspection summary">
+      <div class="sp-inspect-head">
+        <span class="sp-inspect-title" id="inspectTitle">Page inspection</span>
+        <span class="sp-inspect-status is-fresh" id="inspectStatus">FRESH</span>
+      </div>
+      <div class="sp-inspect-meta" id="inspectMeta"></div>
+      <div class="sp-inspect-acts">
+        <button type="button" class="sp-link-btn" id="toggleElementsBtn" aria-expanded="false">Show elements</button>
+        <button type="button" class="sp-link-btn" id="refreshInspectBtn">Re-inspect</button>
+      </div>
+      <div class="sp-el-list" id="inspectElementsList" hidden></div>
+    </section>
+
+    <details class="sp-plan-panel" id="agentPlanPanel" hidden open>
+      <summary class="sp-plan-head">
+        <span>Agent plan</span>
+        <span class="sp-plan-state" id="agentPlanState">idle</span>
+      </summary>
+      <ol class="sp-plan-list" id="agentPlanList"></ol>
+    </details>
+
+    <main class="sp-messages" id="messages" role="log" aria-live="polite" aria-label="Conversation">
+      <div class="sp-empty" id="emptyState">
+        <p class="sp-empty-title">Ready when you are.</p>
+        <div class="sp-empty-setup" id="emptySetupCard">
+          <p class="sp-empty-hint">Connect <strong>Gemini</strong>, <strong>OpenRouter</strong>, <strong>Ollama</strong>, <strong>LM Studio</strong>, or any <strong>Custom OpenAI-compatible URL</strong> in Settings → AI.<br>API keys stay AES-GCM-256 encrypted locally and are excluded from backups.</p>
+          <button type="button" class="sp-btn sp-btn-primary sp-btn-sm sp-empty-cta" id="emptySettingsBtn">Open Settings → AI</button>
+        </div>
+        <p class="sp-empty-hint" id="emptyReadyHint" hidden>API keys stay encrypted locally. Attach tabs explicitly, toggle Tools or Agent mode, and approve every write/delete or browser action once.</p>
+        <div class="sp-quick-chips" id="quickChips" role="group" aria-label="Quick actions">
+          <button type="button" class="sp-chip" data-quick="summarize">Summarize this page</button>
+          <button type="button" class="sp-chip" data-quick="tasks">Extract tasks → To-do</button>
+          <button type="button" class="sp-chip" data-quick="compare" id="chipCompare" disabled>Compare attached tabs</button>
+          <button type="button" class="sp-chip" data-quick="inspect">Inspect interactive elements</button>
+          <button type="button" class="sp-chip" data-quick="myday">My day (Tasks + Calendar)</button>
+        </div>
+      </div>
+    </main>
+
+    <div class="sp-error" id="errorBanner" role="alert" hidden></div>
+
+    <footer class="sp-composer">
+      <label class="sp-sr" for="promptInput">Message SmartTabs AI</label>
+      <textarea id="promptInput" class="sp-input" rows="2" maxlength="8000" placeholder="Ask SmartTabs AI… (Enter to send, Shift+Enter for newline)"></textarea>
+      <div class="sp-composer-row">
+        <span class="sp-meta-note" id="composerMeta">Local session only</span>
+        <div class="sp-composer-btns">
+          <button type="button" class="sp-btn sp-btn-danger" id="stopBtn" hidden>Stop</button>
+          <button type="button" class="sp-btn sp-btn-primary" id="sendBtn">Send</button>
+        </div>
+      </div>
+    </footer>
+  </div>
+
+  <!-- Inline accessible confirmation overlay for Clear conversation -->
+  <div class="sp-confirm-backdrop" id="confirmModal" role="dialog" aria-modal="true" aria-labelledby="confirmTitle" hidden>
+    <div class="sp-confirm-card">
+      <h2 id="confirmTitle" class="sp-confirm-title">Clear conversation?</h2>
+      <p class="sp-confirm-text">Removes all messages from the current active session. Your saved provider settings stay intact.</p>
+      <div class="sp-confirm-acts">
+        <button type="button" class="sp-btn" id="confirmCancel">Cancel</button>
+        <button type="button" class="sp-btn sp-btn-danger" id="confirmOk">Clear</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Explicit Tab Picker modal (optional `tabs` permission requested only on click) -->
+  <div class="sp-confirm-backdrop" id="tabPickerModal" role="dialog" aria-modal="true" aria-labelledby="tabPickerTitle" hidden>
+    <div class="sp-confirm-card sp-modal-wide">
+      <h2 id="tabPickerTitle" class="sp-confirm-title">Attach open tabs (read-only)</h2>
+      <p class="sp-confirm-text">Only tabs you select are read (up to 5). Visible text, headings, and selected text only — never passwords, cookies, hidden fields, or internal browser pages.</p>
+      <div class="sp-picker-error" id="tabPickerError" role="alert" hidden></div>
+      <div class="sp-picker-list" id="tabPickerList"></div>
+      <div class="sp-confirm-acts">
+        <button type="button" class="sp-btn" id="tabPickerCancel">Cancel</button>
+        <button type="button" class="sp-btn sp-btn-primary" id="tabPickerApply">Attach selected</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Tool Approval confirmation modal (every write, delete, and approved browser action pauses here) -->
+  <div class="sp-confirm-backdrop" id="toolApprovalModal" role="dialog" aria-modal="true" aria-labelledby="toolApprovalTitle" hidden>
+    <div class="sp-confirm-card sp-modal-wide">
+      <div class="sp-approval-head">
+        <h2 id="toolApprovalTitle" class="sp-confirm-title">Approve action?</h2>
+        <span class="sp-approval-badge is-write" id="toolApprovalBadge">MODERATE</span>
+      </div>
+      <p class="sp-confirm-text" id="toolApprovalSummary"></p>
+      <div class="sp-approval-meta" id="toolApprovalToolName"></div>
+      <div class="sp-approval-preview" id="toolApprovalPreview" hidden></div>
+      <pre class="sp-approval-args" id="toolApprovalArgs"></pre>
+      <div class="sp-confirm-acts">
+        <button type="button" class="sp-btn" id="toolApprovalDeny">Deny</button>
+        <button type="button" class="sp-btn sp-btn-primary" id="toolApprovalApprove">Approve</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Navigation pause checkpoint modal (Agent Task Mode) -->
+  <div class="sp-confirm-backdrop" id="navResumeModal" role="dialog" aria-modal="true" aria-labelledby="navResumeTitle" hidden>
+    <div class="sp-confirm-card sp-modal-wide">
+      <h2 id="navResumeTitle" class="sp-confirm-title">Page navigated — continue?</h2>
+      <p class="sp-confirm-text" id="navResumeText">The previous action navigated the tab to a new page. Old element references were cleared.</p>
+      <div class="sp-confirm-acts">
+        <button type="button" class="sp-btn" id="navResumeStop">Stop here</button>
+        <button type="button" class="sp-btn sp-btn-primary" id="navResumeContinue">Continue</button>
+      </div>
+    </div>
+  </div>
+
+  <script type="module" src="js/sidepanel.js"></script>
+</body>
+</html>
