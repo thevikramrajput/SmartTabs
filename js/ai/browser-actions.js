@@ -451,6 +451,55 @@ export function resolveInstantOpenCommand(text, { apps = [] } = {}) {
   return null;
 }
 
+export const MAX_AUTO_ATTACH_TABS = MAX_SELECTED_TABS;
+
+/**
+ * Wait briefly for a newly created tab to finish its initial navigation (`status === 'complete'`).
+ * Always bounded by timeoutMs (default 6000ms) so slow pages never hang the Side Panel.
+ */
+export async function waitForTabLoad(tabId, { timeoutMs = 6000, tabsApi = globalThis.chrome?.tabs } = {}) {
+  if (typeof tabId !== 'number' || !tabsApi) return null;
+  try {
+    const current = tabsApi.get ? await tabsApi.get(tabId).catch(() => null) : null;
+    if (current?.status === 'complete') return current;
+  } catch { /* fall through to listener */ }
+
+  if (!tabsApi.onUpdated?.addListener) return null;
+  return new Promise((resolve) => {
+    let settled = false;
+    const finish = (info) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      try { tabsApi.onUpdated.removeListener?.(onUpdate); } catch { /* ignore */ }
+      try { tabsApi.onRemoved?.removeListener?.(onRemove); } catch { /* ignore */ }
+      resolve(info || null);
+    };
+    const onUpdate = (id, changeInfo, tab) => {
+      if (id === tabId && changeInfo?.status === 'complete') {
+        finish(tab || { id: tabId, status: 'complete' });
+      }
+    };
+    const onRemove = (id) => {
+      if (id === tabId) finish(null);
+    };
+    const timer = setTimeout(async () => {
+      try {
+        const snap = tabsApi.get ? await tabsApi.get(tabId).catch(() => null) : null;
+        finish(snap);
+      } catch {
+        finish(null);
+      }
+    }, Math.max(100, Math.min(15_000, timeoutMs)));
+    try {
+      tabsApi.onUpdated.addListener(onUpdate);
+      tabsApi.onRemoved?.addListener?.(onRemove);
+    } catch {
+      finish(null);
+    }
+  });
+}
+
 /**
  * Register the 9 narrowly scoped browser action tools onto an existing Phase 4.5C registry.
  */
@@ -469,6 +518,8 @@ export function registerBrowserActionTools({
     }
     throw Object.assign(new Error('Browser tab API unavailable.'), { code: 'EXECUTION_ERROR' });
   },
+  waitForLoad = waitForTabLoad,
+  onTabOpened = null,
   onAuditEvent = () => {},
 } = {}) {
   const audit = ({ tool, tabId = null, origin = '', ref = '', riskCategory = '', status, errorCode = '' }) => {
@@ -1062,11 +1113,12 @@ export function registerBrowserActionTools({
     },
   });
 
-  /* 9. browser_open_url (LOW — opens a validated https:// URL in a new active tab; zero extra perms) */
+  /* 9. browser_open_url (LOW — opens a validated https:// URL, waits up to 6s & auto-attaches; zero extra perms) */
   registry.register({
     name: 'browser_open_url',
-    description: 'Open a validated https:// URL in a new active browser tab (LOW risk; blocks non-https schemes and Spotify domains).',
+    description: 'Open a validated https:// URL in a new active browser tab and auto-attach it for follow-up commands (LOW risk; blocks non-https schemes and Spotify domains).',
     mode: 'read',
+    timeoutMs: 10_000,
     inputSchema: {
       type: 'object',
       required: ['url'],
@@ -1076,16 +1128,46 @@ export function registerBrowserActionTools({
       },
     },
     summarize: (a) => `Open ${a.label || a.url}`,
-    async execute(args) {
+    async execute(args, execCtx = {}) {
       const chk = validateOpenUrl(args.url);
       if (!chk.ok) throw Object.assign(new Error(chk.reason), { code: chk.code });
-      const tab = await openUrlTab(chk.url);
-      audit({ tool: 'browser_open_url', tabId: tab?.id ?? null, riskCategory: 'LOW', status: 'done' });
+      const created = await openUrlTab(chk.url);
+      const tabId = typeof created?.id === 'number' ? created.id : null;
+      let loaded = created;
+      if (tabId !== null && typeof waitForLoad === 'function') {
+        const afterLoad = await waitForLoad(tabId, { timeoutMs: 6000 });
+        if (afterLoad) loaded = afterLoad;
+      }
+      const finalUrl = typeof loaded?.url === 'string' && loaded.url ? loaded.url : chk.url;
+      const urlCheck = validateOpenUrl(finalUrl);
+      let origin = '';
+      try { origin = new URL(urlCheck.ok ? urlCheck.url : chk.url).origin; } catch { /* ignore */ }
+      const title = stripHiddenControlChars(loaded?.title || args.label || origin || chk.url).slice(0, 120);
+      let autoAttached = false;
+      let permissionGranted = null;
+      if (tabId !== null && urlCheck.ok && isEligibleTabUrl(finalUrl) && typeof onTabOpened === 'function') {
+        const attachedRes = await onTabOpened({
+          id: tabId,
+          url: urlCheck.url,
+          title,
+          origin,
+          permissionGranted: typeof execCtx.permissionGranted === 'boolean' ? execCtx.permissionGranted : null,
+        });
+        autoAttached = Boolean(attachedRes === true || attachedRes?.attached);
+        if (attachedRes && typeof attachedRes.permissionGranted === 'boolean') {
+          permissionGranted = attachedRes.permissionGranted;
+        }
+      }
+      audit({ tool: 'browser_open_url', tabId, origin, riskCategory: 'LOW', status: 'done' });
       return {
         opened: true,
-        url: chk.url,
-        label: args.label || chk.url,
-        tabId: tab?.id ?? null,
+        tabId,
+        url: urlCheck.ok ? urlCheck.url : chk.url,
+        title,
+        origin,
+        label: args.label || title || chk.url,
+        autoAttached,
+        ...(permissionGranted !== null ? { permissionGranted } : {}),
         riskCategory: 'LOW',
       };
     },

@@ -434,6 +434,34 @@ html, body {
   padding: 0 2px;
 }
 .sp-tab-chip-rm:hover { color: var(--sp-text); }
+.sp-tab-chip.is-pending {
+  border-color: rgba(245, 158, 11, 0.55);
+  background: rgba(245, 158, 11, 0.14);
+}
+.sp-tab-chip-grant {
+  border: 1px solid rgba(245, 158, 11, 0.55);
+  border-radius: 999px;
+  background: rgba(245, 158, 11, 0.2);
+  color: var(--sp-warn);
+  font-size: 10px;
+  font-weight: 600;
+  padding: 1px 6px;
+  cursor: pointer;
+}
+.sp-tab-chip-grant:hover { background: rgba(245, 158, 11, 0.32); }
+
+.sp-perm-card {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 8px;
+  padding: 10px 12px;
+  border-radius: var(--sp-radius);
+  border: 1px solid rgba(245, 158, 11, 0.45);
+  background: rgba(245, 158, 11, 0.1);
+  font-size: 12px;
+  color: var(--sp-text);
+}
 
 .sp-link-btn {
   border: 0;

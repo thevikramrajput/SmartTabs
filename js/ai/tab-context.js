@@ -176,6 +176,28 @@ export async function ensureTabOriginPermission(origin, { request = false, perms
 }
 
 /**
+ * Upsert an agent-opened tab into the attached-tab list while enforcing:
+ * - Only eligible URLs may attach (blocks spotify.com, chrome://, file://, javascript:, data:).
+ * - Deduplicates by tab id and moves the updated tab to the end (most recent = default target).
+ * - Enforces maxTabs (default MAX_SELECTED_TABS = 5), evicting the oldest tab when full.
+ */
+export function upsertAttachedTab(existingList, newTab, maxTabs = MAX_SELECTED_TABS) {
+  const base = Array.isArray(existingList) ? existingList.filter(Boolean) : [];
+  if (!newTab || typeof newTab.id !== 'number' || !isEligibleTabUrl(newTab.url)) {
+    return { tabs: base, evictedTabIds: [], attached: false };
+  }
+  const cap = Math.max(1, Number.isInteger(maxTabs) ? maxTabs : MAX_SELECTED_TABS);
+  const filtered = base.filter((t) => t.id !== newTab.id);
+  const next = [...filtered, newTab];
+  const evictedTabIds = [];
+  while (next.length > cap) {
+    const dropped = next.shift();
+    if (dropped && typeof dropped.id === 'number') evictedTabIds.push(dropped.id);
+  }
+  return { tabs: next, evictedTabIds, attached: true };
+}
+
+/**
  * Return a minimal, safe tab metadata projection strictly for explicitly attached tabs.
  * Unattached tabs are never returned by callers to model prompts, logs, or errors.
  */
