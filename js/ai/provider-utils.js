@@ -4,6 +4,34 @@
 export const DEFAULT_AI_TIMEOUT_MS = 45_000;
 export const AGENT_AI_TIMEOUT_MS = 60_000;
 export const DEFAULT_AI_TEMPERATURE = 0.4;
+export const MAX_FALLBACK_MODELS = 5;
+export const MAX_FAILOVER_HOPS = 2;
+
+const FAILOVER_HTTP_STATUSES = new Set([404, 429, 500, 502, 503, 504]);
+const FAILOVER_ERROR_CODES = new Set(['MODEL_NOT_FOUND', 'RATE_LIMIT', 'PROVIDER_ERROR', 'TIMEOUT']);
+
+export function isFailoverEligibleError(err) {
+  if (!err) return false;
+  if (err.code === 'AUTH' || err.code === 'CANCELLED' || err.code === 'BAD_ENDPOINT' || err.code === 'EMPTY_PROMPT' || err.code === 'BAD_REQUEST') {
+    return false;
+  }
+  if (err.status === 401 || err.status === 403) return false;
+  if (FAILOVER_ERROR_CODES.has(err.code)) return true;
+  if (FAILOVER_HTTP_STATUSES.has(Number(err.status))) return true;
+  return false;
+}
+
+export function buildModelAttemptOrder(primaryModel, fallbackModels = [], maxHops = MAX_FAILOVER_HOPS) {
+  const out = [];
+  const push = (m) => {
+    const s = String(m || '').trim();
+    if (!s || out.includes(s)) return;
+    out.push(s);
+  };
+  push(primaryModel);
+  for (const fb of Array.isArray(fallbackModels) ? fallbackModels : []) push(fb);
+  return out.slice(0, 1 + Math.max(0, maxHops));
+}
 
 export class AiError extends Error {
   constructor(code, message, { status = 0, provider = '', detail = '' } = {}) {

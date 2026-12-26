@@ -952,6 +952,13 @@ async function handleSend() {
           messages: priorChat,
           systemPrompt: combinedSystem,
           model: prov.model,
+          fallbackModels: prov.fallbackModels || [],
+          onFallback: ({ fromModel, toModel }) => {
+            if (myConvId !== conversationId) return;
+            pendingAssistant.model = toModel;
+            composerMeta.textContent = `Switched from ${fromModel} to ${toModel}`;
+            statusEl.textContent = `Primary unavailable — switched to ${toModel}`;
+          },
           signal: ctrl.signal,
           requestApproval: (req) => requestToolApproval(req),
           confirmNavigationResume: (info) => askNavigationResume(info),
@@ -979,6 +986,13 @@ async function handleSend() {
           messages: priorChat,
           systemPrompt: combinedSystem,
           model: prov.model,
+          fallbackModels: prov.fallbackModels || [],
+          onFallback: ({ fromModel, toModel }) => {
+            if (myConvId !== conversationId) return;
+            pendingAssistant.model = toModel;
+            composerMeta.textContent = `Switched from ${fromModel} to ${toModel}`;
+            statusEl.textContent = `Primary unavailable — switched to ${toModel}`;
+          },
           signal: ctrl.signal,
           requestApproval: (req) => requestToolApproval(req),
           onToolEvent: (evt) => {
@@ -993,6 +1007,7 @@ async function handleSend() {
       }
       if (myConvId !== conversationId) return;
       pendingAssistant.streaming = false;
+      pendingAssistant.model = result.model || pendingAssistant.model;
       pendingAssistant.text = result.text || '';
       renderAllMessages();
       await persistActiveThread();
@@ -1029,16 +1044,24 @@ async function handleSend() {
       messages: priorChat,
       systemPrompt: combinedSystem,
       model: prov.model,
+      fallbackModels: prov.fallbackModels || [],
       stream: true,
       conversationId: myConvId,
       getActiveConversationId: () => conversationId,
-      onChunk: (_delta, fullText) => {
+      onFallback: ({ fromModel, toModel }) => {
+        assistantMsg.model = toModel;
+        composerMeta.textContent = `Switched from ${fromModel} to ${toModel}`;
+        statusEl.textContent = `Primary unavailable — switched to ${toModel}`;
+      },
+      onChunk: (_delta, fullText, answeringModel) => {
         assistantMsg.text = fullText;
+        if (answeringModel) assistantMsg.model = answeringModel;
         if (lastBody) renderSafeContent(lastBody, fullText);
         messagesEl.scrollTop = messagesEl.scrollHeight;
       },
       onComplete: (res) => {
         assistantMsg.streaming = false;
+        assistantMsg.model = res.model || assistantMsg.model;
         assistantMsg.text = res.text;
         lastArt?.classList.remove('is-streaming');
         renderAllMessages();

@@ -50,7 +50,7 @@ export function createOllamaAdapter(config, { fetchImpl = globalThis.fetch } = {
       }
     },
 
-    async sendMessage({ messages, systemPrompt = '', model, stream = true, onChunk, signal, timeoutMs: overrideMs } = {}) {
+    async sendMessage({ messages, systemPrompt = '', model, stream = true, onChunk, signal, timeoutMs: overrideMs, maxTokens } = {}) {
       const ep = validateAiEndpoint(baseEndpoint, { allowLocalNetwork });
       if (!ep.ok) throw new AiError('BAD_ENDPOINT', ep.reason, { provider: 'ollama' });
       const useModel = String(model || config.model || '').trim();
@@ -65,6 +65,7 @@ export function createOllamaAdapter(config, { fetchImpl = globalThis.fetch } = {
         model: useModel,
         messages: systemPrompt ? [{ role: 'system', content: systemPrompt }, ...cleanMsgs] : cleanMsgs,
         stream: Boolean(stream && onChunk),
+        ...(Number.isFinite(maxTokens) && maxTokens > 0 ? { options: { num_predict: Math.floor(maxTokens) } } : {}),
       };
 
       const linked = createLinkedAbort(signal, overrideMs ?? timeoutMs);

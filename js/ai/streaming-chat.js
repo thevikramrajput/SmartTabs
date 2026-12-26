@@ -5,7 +5,7 @@
 // - Conversation-epoch guard so stale chunks NEVER bleed into a new conversation
 // - Zero automatic retries (never duplicates output or incurs unexpected costs)
 import { createProviderAdapter } from './provider-registry.js';
-import { AiError } from './provider-utils.js';
+import { AiError, buildModelAttemptOrder, isFailoverEligibleError } from './provider-utils.js';
 
 export function createStreamingChatController({ fetchImpl = globalThis.fetch } = {}) {
   let activeCtrl = null;
@@ -27,10 +27,12 @@ export function createStreamingChatController({ fetchImpl = globalThis.fetch } =
       messages,
       systemPrompt = '',
       model,
+      fallbackModels,
       stream = true,
       conversationId = '',
       getActiveConversationId = () => conversationId,
       onChunk,
+      onFallback,
       onComplete,
       onError,
     }) {
@@ -41,23 +43,45 @@ export function createStreamingChatController({ fetchImpl = globalThis.fetch } =
       activeCtrl = ctrl;
 
       const isCurrent = () => myGen === activeGen && getActiveConversationId() === conversationId;
+      const attemptOrder = buildModelAttemptOrder(
+        model || providerConfig?.model,
+        Array.isArray(fallbackModels) ? fallbackModels : (providerConfig?.fallbackModels || [])
+      );
 
       try {
         const adapter = createProviderAdapter(providerConfig, { fetchImpl });
-        const result = await adapter.sendMessage({
-          messages,
-          systemPrompt,
-          model,
-          stream,
-          signal: ctrl.signal,
-          onChunk: (delta, full) => {
-            if (!isCurrent()) return;
-            onChunk?.(delta, full);
-          },
-        });
-        if (!isCurrent()) return null;
-        onComplete?.(result);
-        return result;
+        let lastErr = null;
+        for (let i = 0; i < attemptOrder.length; i++) {
+          const useModel = attemptOrder[i];
+          let emittedAny = false;
+          try {
+            const result = await adapter.sendMessage({
+              messages,
+              systemPrompt,
+              model: useModel,
+              stream,
+              signal: ctrl.signal,
+              onChunk: (delta, full) => {
+                if (!isCurrent()) return;
+                emittedAny = true;
+                onChunk?.(delta, full, useModel);
+              },
+            });
+            if (!isCurrent()) return null;
+            const finalRes = result?.model ? result : { ...result, model: useModel };
+            onComplete?.(finalRes);
+            return finalRes;
+          } catch (err) {
+            lastErr = err;
+            if (!isCurrent()) return null;
+            const canFailover = !emittedAny && !ctrl.signal.aborted && i < attemptOrder.length - 1 && isFailoverEligibleError(err);
+            if (!canFailover) throw err;
+            try {
+              onFallback?.({ fromModel: useModel, toModel: attemptOrder[i + 1], reason: err?.message || err?.code || 'unavailable' });
+            } catch { /* ignore UI error */ }
+          }
+        }
+        throw lastErr || new AiError('UNKNOWN', 'AI request failed.');
       } catch (err) {
         if (!isCurrent()) return null;
         const normalized = err instanceof AiError

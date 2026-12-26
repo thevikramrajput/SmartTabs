@@ -72,7 +72,7 @@ export function createOpenAiCompatibleAdapter(config, { extraHeaders = {}, offli
       }
     },
 
-    async sendMessage({ messages, systemPrompt = '', model, stream = true, onChunk, signal, timeoutMs: overrideMs } = {}) {
+    async sendMessage({ messages, systemPrompt = '', model, stream = true, onChunk, signal, timeoutMs: overrideMs, maxTokens } = {}) {
       const ep = validateAiEndpoint(baseEndpoint, { allowLocalNetwork });
       if (!ep.ok) throw new AiError('BAD_ENDPOINT', ep.reason, { provider: providerId });
       const useModel = String(model || config.model || '').trim();
@@ -89,6 +89,7 @@ export function createOpenAiCompatibleAdapter(config, { extraHeaders = {}, offli
         messages: reqMessages,
         temperature: DEFAULT_AI_TEMPERATURE,
         stream: Boolean(stream && onChunk),
+        ...(Number.isFinite(maxTokens) && maxTokens > 0 ? { max_tokens: Math.floor(maxTokens) } : {}),
       };
 
       const linked = createLinkedAbort(signal, overrideMs ?? timeoutMs);

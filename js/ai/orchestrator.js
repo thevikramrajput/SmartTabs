@@ -8,7 +8,7 @@
 // - Pauses in awaiting_navigation_resume if an approved click causes navigation to a new URL.
 // - Zero console.* logging of prompts, page content, URLs, or API keys.
 import { parseStructuredToolCall, buildToolSystemPrompt } from './tool-loop.js';
-import { AGENT_AI_TIMEOUT_MS } from './provider-utils.js';
+import { AGENT_AI_TIMEOUT_MS, buildModelAttemptOrder, isFailoverEligibleError } from './provider-utils.js';
 
 export const MAX_PLAN_STEPS = 6;
 export const MAX_AGENT_TOOL_CALLS = 10;
@@ -79,6 +79,8 @@ export async function runAgentTask({
   messages,
   systemPrompt = '',
   model,
+  fallbackModels = [],
+  onFallback = () => {},
   maxSteps = MAX_PLAN_STEPS,
   maxToolCalls = MAX_AGENT_TOOL_CALLS,
   requestApproval = async () => ({ approved: false, approvalToken: '' }),
@@ -97,6 +99,34 @@ export async function runAgentTask({
   const toolLog = [];
   const working = [...messages];
   const fullSystem = `${systemPrompt}\n\n${buildPlannerPrompt(registry)}`.trim();
+  const attemptOrder = buildModelAttemptOrder(model, fallbackModels);
+  let activeModel = model;
+
+  async function callWithFailover() {
+    const order = attemptOrder.length ? attemptOrder : [activeModel];
+    let lastErr = null;
+    for (let i = 0; i < order.length; i++) {
+      const m = order[i];
+      try {
+        const r = await adapter.sendMessage({
+          messages: working,
+          systemPrompt: fullSystem,
+          model: m,
+          stream: false,
+          timeoutMs: AGENT_AI_TIMEOUT_MS,
+          signal,
+        });
+        activeModel = r?.model || m;
+        return r;
+      } catch (err) {
+        lastErr = err;
+        const canRetry = !signal?.aborted && i < order.length - 1 && isFailoverEligibleError(err);
+        if (!canRetry) throw err;
+        try { onFallback({ fromModel: m, toModel: order[i + 1], reason: err?.message || err?.code || 'unavailable' }); } catch { /* ignore */ }
+      }
+    }
+    throw lastErr;
+  }
 
   const emit = (type, extra = {}) => {
     try { onEvent({ type, state, plan: plan.map((p) => ({ ...p })), ...extra }); } catch { /* ignore UI listener errors */ }
@@ -135,14 +165,7 @@ export async function runAgentTask({
         };
       }
 
-      const res = await adapter.sendMessage({
-        messages: working,
-        systemPrompt: fullSystem,
-        model,
-        stream: false,
-        timeoutMs: AGENT_AI_TIMEOUT_MS,
-        signal,
-      });
+      const res = await callWithFailover();
       checkAbort();
 
       // Accept an initial plan envelope once
@@ -168,7 +191,7 @@ export async function runAgentTask({
         }
         state = ORCHESTRATOR_STATES.COMPLETED;
         emit('task_finished', { reason: 'COMPLETED' });
-        return { text: res.text, tokens: res.tokens || 0, state, plan, toolLog, stoppedOnLimit: false };
+        return { text: res.text, tokens: res.tokens || 0, model: res.model || activeModel, state, plan, toolLog, stoppedOnLimit: false };
       }
 
       if (!plan.length) {

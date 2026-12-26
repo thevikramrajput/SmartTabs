@@ -27,6 +27,15 @@ import {
   sendAiRequest,
 } from './ai-service.js';
 import {
+  buildOllamaOriginsGuide,
+  filterChatModels,
+  getRecommendedFallbacks,
+  isLikelyChatModel,
+  pickBestPrimaryAndBackups,
+  probeAvailableModels,
+} from './ai/model-probe.js';
+import { ensureTabOriginPermission } from './ai/tab-context.js';
+import {
   FAVICON_STORAGE_KEY, DEFAULT_FAVICON_HREF, MAX_LOOK_PRESETS,
   normalizeFaviconMode, isSafeFaviconDataUrl, validateFaviconBuffer,
   validateWallpaperFile, applyFaviconToHead,
@@ -3726,13 +3735,42 @@ function renderAiProviderSettings(el) {
     let editId = activeProviderId || (providers[0]?.id ?? '');
     let isNew = !providers.length;
     let showKey = false;
+    let discoveredModels = [];
+    let probeResults = new Map();
+    let probeAbort = null;
+    let showNonChat = false;
+    let pickerOpen = false;
+    let ollamaGuideOpen = false;
+    let draftFallbacks = [];
+    const autoDiscoveredFor = new Set();
+
+    const makeEmptyProvider = () => ({
+      id: makeProviderId(),
+      type: 'openai',
+      label: 'OpenAI-compatible',
+      endpoint: AI_PROVIDERS.openai.defaultEndpoint,
+      model: AI_PROVIDERS.openai.defaultModel,
+      fallbackModels: [],
+      apiKey: '',
+      allowLocalNetwork: false,
+      customHeaders: {},
+    });
 
     const currentEditing = () => {
-      if (isNew) {
-        return { id: makeProviderId(), type: 'openai', label: 'OpenAI-compatible', endpoint: AI_PROVIDERS.openai.defaultEndpoint, model: AI_PROVIDERS.openai.defaultModel, apiKey: '', allowLocalNetwork: false, customHeaders: {} };
-      }
-      return providers.find((p) => p.id === editId) || providers[0] || { id: makeProviderId(), type: 'openai', label: 'OpenAI-compatible', endpoint: AI_PROVIDERS.openai.defaultEndpoint, model: AI_PROVIDERS.openai.defaultModel, apiKey: '', allowLocalNetwork: false, customHeaders: {} };
+      if (isNew) return makeEmptyProvider();
+      return providers.find((p) => p.id === editId) || providers[0] || makeEmptyProvider();
     };
+
+    const syncDraftFromCurrent = () => {
+      const cur = currentEditing();
+      draftFallbacks = Array.isArray(cur.fallbackModels) ? [...cur.fallbackModels] : [];
+      discoveredModels = [];
+      probeResults = new Map();
+      pickerOpen = false;
+      ollamaGuideOpen = false;
+      if (probeAbort) { probeAbort.abort(); probeAbort = null; }
+    };
+    syncDraftFromCurrent();
 
     const draw = (statusText = '', isErr = false) => {
       const cur = currentEditing();
@@ -3766,19 +3804,30 @@ function renderAiProviderSettings(el) {
               <input type="text" class="s-input ai-label" maxlength="60" placeholder="My provider">
             </label>
           </div>
-          <div class="ai-cfg-row">
-            <label class="ai-cfg-lab">Model identifier
-              <input type="text" class="s-input ai-model" maxlength="120" list="aiModelList" placeholder="Model name">
-              <datalist id="aiModelList"></datalist>
-            </label>
-            <div class="ai-cfg-lab">
-              <span>Model discovery</span>
+          <div class="ai-model-section">
+            <div class="ai-cfg-lab">Model identifier (searchable picker — manual typing supported)
+              <div class="ai-model-combo">
+                <input type="text" class="s-input ai-model" maxlength="120" autocomplete="off" spellcheck="false" placeholder="Type or pick a model name">
+                <div class="ai-model-popover" hidden></div>
+              </div>
+            </div>
+            <div class="ai-model-tools">
               <button type="button" class="btn sm ghost ai-discover-models">Load models</button>
+              <button type="button" class="btn sm ghost ai-probe-models">Check available models</button>
+              <button type="button" class="btn sm ghost ai-autoselect-models" hidden>Auto-select best</button>
+              <label class="ai-nonchat-toggle">
+                <input type="checkbox" class="ai-show-nonchat"> Show non-chat models
+              </label>
+            </div>
+            <div class="ai-backups-box">
+              <span class="ai-backups-lab">Backup / fallback models (auto-failover on 404/429/5xx/timeout):</span>
+              <div class="ai-backups-list"></div>
             </div>
           </div>
           <label class="ai-cfg-lab">Endpoint URL (HTTPS remote; http://localhost allowed for local)
             <input type="url" class="s-input ai-ep" maxlength="300" placeholder="https://api.openai.com/v1">
           </label>
+          <div class="ai-ollama-guide-slot"></div>
           <label class="ai-cfg-lab ai-lan-wrap">
             <input type="checkbox" class="ai-lan"> Allow local-network HTTP (RFC1918 LAN IPs)
           </label>
@@ -3806,7 +3855,12 @@ function renderAiProviderSettings(el) {
       const typeSel = el.querySelector('.ai-type');
       const labelIn = el.querySelector('.ai-label');
       const modelIn = el.querySelector('.ai-model');
-      const modelList = el.querySelector('#aiModelList');
+      const popover = el.querySelector('.ai-model-popover');
+      const probeBtn = el.querySelector('.ai-probe-models');
+      const autoBtn = el.querySelector('.ai-autoselect-models');
+      const nonChatCb = el.querySelector('.ai-show-nonchat');
+      const backupsList = el.querySelector('.ai-backups-list');
+      const ollamaSlot = el.querySelector('.ai-ollama-guide-slot');
       const epIn = el.querySelector('.ai-ep');
       const lanIn = el.querySelector('.ai-lan');
       const keyIn = el.querySelector('.ai-key');
@@ -3820,15 +3874,318 @@ function renderAiProviderSettings(el) {
       modelIn.value = cur.model;
       epIn.value = cur.endpoint;
       lanIn.checked = Boolean(cur.allowLocalNetwork);
-      keyIn.value = cur.apiKey;
+      keyIn.value = cur.apiKey || '';
+      nonChatCb.checked = showNonChat;
       hdrIn.value = cur.customHeaders && Object.keys(cur.customHeaders).length ? JSON.stringify(cur.customHeaders) : '';
       status.textContent = statusText || (isAiConfigured(cur) ? 'Configured locally. Never sent until you click Send.' : `Set endpoint${preset.needsKey ? ' and API key' : ''} to enable ${preset.label}.`);
+
+      const makeBadge = (text, cls = '') => {
+        const span = document.createElement('span');
+        span.className = `ai-mbadge${cls ? ` ${cls}` : ''}`;
+        span.textContent = text;
+        return span;
+      };
+
+      const renderBackups = () => {
+        backupsList.replaceChildren();
+        if (!draftFallbacks.length) {
+          const empty = document.createElement('span');
+          empty.className = 's-hint';
+          empty.textContent = 'No backups set yet. Click "Load models" or "+ Backup" in the picker.';
+          backupsList.append(empty);
+          return;
+        }
+        draftFallbacks.forEach((m, idx) => {
+          const chip = document.createElement('span');
+          chip.className = 'ai-fb-chip';
+          const lbl = document.createElement('span');
+          lbl.className = 'ai-fb-label';
+          lbl.textContent = `#${idx + 1} ${m}`;
+          chip.append(lbl);
+          if (idx > 0) {
+            const up = document.createElement('button');
+            up.type = 'button';
+            up.className = 'ai-fb-act';
+            up.title = 'Move up';
+            up.textContent = '↑';
+            up.addEventListener('click', () => {
+              const t = draftFallbacks[idx - 1];
+              draftFallbacks[idx - 1] = m;
+              draftFallbacks[idx] = t;
+              renderBackups();
+              renderPopover();
+            });
+            chip.append(up);
+          }
+          if (idx < draftFallbacks.length - 1) {
+            const dn = document.createElement('button');
+            dn.type = 'button';
+            dn.className = 'ai-fb-act';
+            dn.title = 'Move down';
+            dn.textContent = '↓';
+            dn.addEventListener('click', () => {
+              const t = draftFallbacks[idx + 1];
+              draftFallbacks[idx + 1] = m;
+              draftFallbacks[idx] = t;
+              renderBackups();
+              renderPopover();
+            });
+            chip.append(dn);
+          }
+          const rm = document.createElement('button');
+          rm.type = 'button';
+          rm.className = 'ai-fb-act is-rm';
+          rm.title = `Remove ${m}`;
+          rm.textContent = '×';
+          rm.addEventListener('click', () => {
+            draftFallbacks = draftFallbacks.filter((x) => x !== m);
+            renderBackups();
+            renderPopover();
+          });
+          chip.append(rm);
+          backupsList.append(chip);
+        });
+      };
+
+      const renderPopover = () => {
+        const q = modelIn.value.trim().toLowerCase();
+        const pool = filterChatModels(
+          [
+            ...(modelIn.value.trim() ? [modelIn.value.trim()] : []),
+            ...draftFallbacks,
+            ...discoveredModels,
+          ],
+          { includeNonChat: showNonChat }
+        );
+        const filtered = q ? pool.filter((id) => id.toLowerCase().includes(q) || !discoveredModels.length) : pool;
+        const workingCount = [...probeResults.values()].filter((r) => r.status === 'working').length;
+        autoBtn.hidden = workingCount === 0;
+
+        popover.hidden = !pickerOpen;
+        if (!pickerOpen) return;
+        popover.replaceChildren();
+
+        if (!filtered.length) {
+          const empty = document.createElement('div');
+          empty.className = 'ai-mp-empty';
+          empty.textContent = discoveredModels.length
+            ? 'No matching models. Enable "Show non-chat models" or type a model ID manually.'
+            : 'Click "Load models" to discover available models, or type a model ID directly.';
+          popover.append(empty);
+          return;
+        }
+
+        const primaryId = modelIn.value.trim();
+        for (const id of filtered.slice(0, 80)) {
+          const row = document.createElement('div');
+          row.className = 'ai-mp-row';
+          const main = document.createElement('div');
+          main.className = 'ai-mp-main';
+          const name = document.createElement('span');
+          name.className = 'ai-mp-name';
+          name.textContent = id;
+          const badges = document.createElement('div');
+          badges.className = 'ai-mp-badges';
+          if (id === primaryId) badges.append(makeBadge('Primary', 'is-primary'));
+          const fbIdx = draftFallbacks.indexOf(id);
+          if (fbIdx >= 0) badges.append(makeBadge(`Backup #${fbIdx + 1}`, 'is-backup'));
+          if (!isLikelyChatModel(id)) badges.append(makeBadge('Non-chat', 'is-muted'));
+          const pr = probeResults.get(id);
+          if (pr) {
+            if (pr.status === 'working') badges.append(makeBadge(`Working ${pr.latencyMs}ms`, 'is-ok'));
+            else if (pr.status === 'rate_limited') badges.append(makeBadge('429', 'is-warn'));
+            else if (pr.status === 'timeout') badges.append(makeBadge('Timeout', 'is-warn'));
+            else badges.append(makeBadge(pr.reason || 'Unavailable', 'is-err'));
+          }
+          main.append(name, badges);
+
+          const acts = document.createElement('div');
+          acts.className = 'ai-mp-acts';
+          const pBtn = document.createElement('button');
+          pBtn.type = 'button';
+          pBtn.className = 'btn sm ghost ai-mp-btn';
+          pBtn.textContent = id === primaryId ? 'Selected' : 'Use Primary';
+          pBtn.disabled = id === primaryId;
+          pBtn.addEventListener('mousedown', (ev) => {
+            ev.preventDefault();
+            modelIn.value = id;
+            draftFallbacks = draftFallbacks.filter((x) => x !== id);
+            pickerOpen = false;
+            popover.hidden = true;
+            renderBackups();
+          });
+          const bBtn = document.createElement('button');
+          bBtn.type = 'button';
+          bBtn.className = 'btn sm ghost ai-mp-btn';
+          bBtn.textContent = fbIdx >= 0 ? 'Added' : '+ Backup';
+          bBtn.disabled = fbIdx >= 0 || id === primaryId || draftFallbacks.length >= 5;
+          bBtn.addEventListener('mousedown', (ev) => {
+            ev.preventDefault();
+            if (!draftFallbacks.includes(id) && id !== modelIn.value.trim() && draftFallbacks.length < 5) {
+              draftFallbacks.push(id);
+              renderBackups();
+              renderPopover();
+            }
+          });
+          acts.append(pBtn, bBtn);
+          row.append(main, acts);
+          popover.append(row);
+        }
+      };
+
+      const renderOllamaGuide = () => {
+        ollamaSlot.replaceChildren();
+        if (typeSel.value !== 'ollama') return;
+        const guide = buildOllamaOriginsGuide();
+        const details = document.createElement('details');
+        details.className = 'ai-ollama-guide';
+        details.open = ollamaGuideOpen;
+        details.addEventListener('toggle', () => { ollamaGuideOpen = details.open; });
+
+        const sum = document.createElement('summary');
+        sum.textContent = 'How to connect Ollama (local setup & CORS)';
+        details.append(sum);
+
+        const body = document.createElement('div');
+        body.className = 'ai-og-body';
+        const noteP = document.createElement('p');
+        noteP.className = 's-hint';
+        noteP.textContent = `Extension origin: ${guide.origin} · API key is optional and not required for local Ollama.`;
+        body.append(noteP);
+
+        const ol = document.createElement('ol');
+        ol.className = 'ai-og-steps';
+        for (const s of guide.steps) {
+          const li = document.createElement('li');
+          li.textContent = s;
+          ol.append(li);
+        }
+        body.append(ol);
+
+        const addCmd = (title, cmd) => {
+          const wrap = document.createElement('div');
+          wrap.className = 'ai-og-cmd';
+          const head = document.createElement('div');
+          head.className = 'ai-og-cmd-head';
+          const lbl = document.createElement('span');
+          lbl.textContent = title;
+          const cp = document.createElement('button');
+          cp.type = 'button';
+          cp.className = 'btn sm ghost ai-og-copy';
+          cp.textContent = 'Copy';
+          cp.addEventListener('click', async () => {
+            try {
+              await navigator.clipboard.writeText(cmd);
+              cp.textContent = 'Copied';
+              setTimeout(() => { cp.textContent = 'Copy'; }, 1200);
+            } catch { /* ignore */ }
+          });
+          head.append(lbl, cp);
+          const pre = document.createElement('pre');
+          pre.textContent = cmd;
+          wrap.append(head, pre);
+          body.append(wrap);
+        };
+
+        addCmd('Windows (PowerShell — persistent)', guide.winPersistentCmd);
+        addCmd('Windows (PowerShell — current session)', guide.winSessionCmd);
+        addCmd('macOS', guide.macCmd);
+        addCmd('Linux', guide.linuxCmd);
+
+        const grantBtn = document.createElement('button');
+        grantBtn.type = 'button';
+        grantBtn.className = 'btn sm primary ai-og-grant';
+        grantBtn.textContent = 'Grant local access & Load models';
+        grantBtn.addEventListener('click', async () => {
+          let origin = '';
+          try { origin = new URL(epIn.value.trim() || AI_PROVIDERS.ollama.defaultEndpoint).origin; } catch { /* ignore */ }
+          if (origin) {
+            await ensureTabOriginPermission(origin, { request: true }).catch(() => false);
+          }
+          await runDiscovery({ manual: true });
+        });
+        body.append(grantBtn);
+        details.append(body);
+        ollamaSlot.append(details);
+      };
+
+      const collect = () => {
+        let customHeaders = {};
+        if (typeSel.value === 'custom' && hdrIn.value.trim()) {
+          try {
+            customHeaders = sanitizeCustomHeaders(JSON.parse(hdrIn.value));
+          } catch {
+            throw new Error('Custom headers must be a valid JSON object.');
+          }
+        }
+        return {
+          id: isNew ? makeProviderId() : cur.id,
+          type: typeSel.value,
+          label: labelIn.value.trim() || AI_PROVIDERS[typeSel.value].label,
+          model: modelIn.value.trim(),
+          fallbackModels: [...draftFallbacks],
+          endpoint: epIn.value.trim() || AI_PROVIDERS[typeSel.value].defaultEndpoint,
+          apiKey: keyIn.value.trim(),
+          allowLocalNetwork: lanIn.checked,
+          customHeaders,
+        };
+      };
+
+      const runDiscovery = async ({ manual = false } = {}) => {
+        if (manual) {
+          status.classList.remove('err');
+          status.textContent = 'Checking available models…';
+        }
+        try {
+          const next = collect();
+          const models = await discoverProviderModels(next);
+          if (!el.isConnected) return;
+          discoveredModels = models;
+          const chatOnly = filterChatModels(models, { includeNonChat: false });
+          if (chatOnly.length && !modelIn.value.trim()) modelIn.value = chatOnly[0];
+          if (!draftFallbacks.length && chatOnly.length > 1) {
+            draftFallbacks = getRecommendedFallbacks(next.type, modelIn.value.trim(), models);
+            renderBackups();
+          }
+          if (manual) {
+            pickerOpen = true;
+            status.textContent = models.length
+              ? `Found ${chatOnly.length} chat model(s) (${models.length} total).`
+              : 'Connected, but no models were returned.';
+          }
+          renderPopover();
+        } catch (e) {
+          if (!el.isConnected) return;
+          if (typeSel.value === 'ollama') {
+            ollamaGuideOpen = true;
+            renderOllamaGuide();
+          }
+          if (manual) {
+            status.classList.add('err');
+            status.textContent = e?.message || 'Could not list models.';
+          }
+        }
+      };
+
+      renderBackups();
+      renderPopover();
+      renderOllamaGuide();
+
+      modelIn.addEventListener('focus', () => { pickerOpen = true; renderPopover(); });
+      modelIn.addEventListener('input', () => { pickerOpen = true; renderPopover(); });
+      modelIn.addEventListener('blur', () => { setTimeout(() => { pickerOpen = false; popover.hidden = true; }, 160); });
+      nonChatCb.addEventListener('change', () => {
+        showNonChat = nonChatCb.checked;
+        pickerOpen = true;
+        renderPopover();
+      });
 
       el.querySelectorAll('.ai-prov-chip').forEach((chip) => {
         chip.addEventListener('click', () => {
           isNew = false;
           editId = chip.dataset.pid;
           showKey = false;
+          syncDraftFromCurrent();
           draw();
         });
       });
@@ -3836,6 +4193,7 @@ function renderAiProviderSettings(el) {
       el.querySelector('.ai-add-prov').addEventListener('click', () => {
         isNew = true;
         showKey = false;
+        syncDraftFromCurrent();
         draw('New provider profile ready. Choose a type and click Save provider.');
       });
 
@@ -3862,39 +4220,31 @@ function renderAiProviderSettings(el) {
         labelIn.value = nextPreset.label;
         modelIn.value = nextPreset.defaultModel;
         epIn.value = nextPreset.defaultEndpoint;
+        // Clear masked API key cleanly when switching provider types (prevents bleed into Ollama/LM Studio)
+        keyIn.value = '';
+        keyIn.type = 'password';
+        showKey = false;
+        el.querySelector('.ai-toggle-key').textContent = 'Show';
+        discoveredModels = [];
+        probeResults = new Map();
+        draftFallbacks = getRecommendedFallbacks(typeSel.value, nextPreset.defaultModel);
         hdrWrap.hidden = typeSel.value !== 'custom';
         if (freeLlmWrap) freeLlmWrap.hidden = typeSel.value !== 'custom';
+        ollamaGuideOpen = false;
+        renderBackups();
+        renderPopover();
+        renderOllamaGuide();
       });
 
       el.querySelector('.ai-fill-freellm')?.addEventListener('click', () => {
         typeSel.value = 'custom';
         labelIn.value = 'FreeLLMAPI (Local)';
         epIn.value = 'http://localhost:3001/v1';
+        keyIn.value = '';
         if (!modelIn.value.trim()) modelIn.value = 'auto';
         status.classList.remove('err');
         status.textContent = 'Pre-filled FreeLLMAPI local endpoint (http://localhost:3001/v1). Click Save provider, then Load models.';
       });
-
-      const collect = () => {
-        let customHeaders = {};
-        if (typeSel.value === 'custom' && hdrIn.value.trim()) {
-          try {
-            customHeaders = sanitizeCustomHeaders(JSON.parse(hdrIn.value));
-          } catch {
-            throw new Error('Custom headers must be a valid JSON object.');
-          }
-        }
-        return {
-          id: isNew ? makeProviderId() : cur.id,
-          type: typeSel.value,
-          label: labelIn.value.trim() || AI_PROVIDERS[typeSel.value].label,
-          model: modelIn.value.trim(),
-          endpoint: epIn.value.trim() || AI_PROVIDERS[typeSel.value].defaultEndpoint,
-          apiKey: keyIn.value.trim(),
-          allowLocalNetwork: lanIn.checked,
-          customHeaders,
-        };
-      };
 
       el.querySelector('.ai-save-cfg').addEventListener('click', async () => {
         try {
@@ -3928,22 +4278,67 @@ function renderAiProviderSettings(el) {
         activeProviderId = nextState.activeProviderId;
         editId = activeProviderId || (providers[0]?.id ?? '');
         isNew = !providers.length;
+        syncDraftFromCurrent();
         draw('Provider deleted.');
       });
 
-      el.querySelector('.ai-discover-models').addEventListener('click', async () => {
+      el.querySelector('.ai-discover-models').addEventListener('click', () => runDiscovery({ manual: true }));
+
+      probeBtn.addEventListener('click', async () => {
+        if (probeAbort) {
+          probeAbort.abort();
+          probeAbort = null;
+          probeBtn.textContent = 'Check available models';
+          status.textContent = 'Model availability check stopped.';
+          return;
+        }
+        let next;
+        try { next = collect(); } catch (e) { status.classList.add('err'); status.textContent = e.message; return; }
+        probeAbort = new AbortController();
+        probeBtn.textContent = 'Stop check';
         status.classList.remove('err');
-        status.textContent = 'Checking available models…';
+        status.textContent = 'Probing up to 8 chat models…';
         try {
-          const next = collect();
-          const models = await discoverProviderModels(next);
-          modelList.replaceChildren(...models.map((m) => { const o = document.createElement('option'); o.value = m; return o; }));
-          if (models.length && !modelIn.value.trim()) modelIn.value = models[0];
-          status.textContent = models.length ? `Found ${models.length} models.` : 'Connected, but no models were returned.';
+          if (!discoveredModels.length) {
+            try { discoveredModels = await discoverProviderModels(next); } catch { /* probe configured models anyway */ }
+          }
+          probeResults = new Map();
+          const pool = [next.model, ...draftFallbacks, ...discoveredModels].filter(Boolean);
+          await probeAvailableModels({
+            providerConfig: next,
+            models: pool,
+            signal: probeAbort.signal,
+            onProgress: (entry, all, total) => {
+              probeResults.set(entry.model, entry);
+              status.textContent = `Checked ${all.length}/${total}: ${entry.model} → ${entry.status.replace('_', ' ')}`;
+              pickerOpen = true;
+              renderPopover();
+            },
+          });
+          const best = pickBestPrimaryAndBackups([...probeResults.values()]);
+          status.textContent = best
+            ? `Check complete: ${best.workingCount} working model(s). Fastest: ${best.primary}.`
+            : 'Check complete: no working models responded. See badges in picker.';
+          pickerOpen = true;
+          renderPopover();
         } catch (e) {
           status.classList.add('err');
-          status.textContent = e?.message || 'Could not list models.';
+          status.textContent = e?.message || 'Model check failed.';
+        } finally {
+          probeAbort = null;
+          probeBtn.textContent = 'Check available models';
         }
+      });
+
+      autoBtn.addEventListener('click', () => {
+        const best = pickBestPrimaryAndBackups([...probeResults.values()]);
+        if (!best) return;
+        modelIn.value = best.primary;
+        draftFallbacks = best.fallbackModels;
+        renderBackups();
+        renderPopover();
+        status.classList.remove('err');
+        status.textContent = `Selected primary "${best.primary}" with ${best.fallbackModels.length} backup(s). Click Save provider to persist.`;
       });
 
       el.querySelector('.ai-test-cfg').addEventListener('click', async () => {
@@ -3953,14 +4348,28 @@ function renderAiProviderSettings(el) {
           const next = collect();
           const res = await testProviderConnection(next);
           if (res.models?.length) {
-            modelList.replaceChildren(...res.models.map((m) => { const o = document.createElement('option'); o.value = m; return o; }));
+            discoveredModels = res.models;
+            if (!draftFallbacks.length) draftFallbacks = getRecommendedFallbacks(next.type, modelIn.value.trim(), res.models);
+            renderBackups();
+            renderPopover();
           }
           status.textContent = res.message || 'Connection succeeded.';
         } catch (e) {
+          if (typeSel.value === 'ollama') {
+            ollamaGuideOpen = true;
+            renderOllamaGuide();
+          }
           status.classList.add('err');
           status.textContent = e?.message || 'Connection test failed.';
         }
       });
+
+      // Auto-discover once per provider edit session when endpoint + key/local are ready
+      const sessionKey = `${cur.id}:${cur.type}`;
+      if (!isNew && !autoDiscoveredFor.has(sessionKey) && isAiConfigured(cur)) {
+        autoDiscoveredFor.add(sessionKey);
+        setTimeout(() => { if (el.isConnected) runDiscovery({ manual: false }); }, 150);
+      }
     };
 
     draw();

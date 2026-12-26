@@ -86,7 +86,7 @@ export function createGeminiAdapter(config, { fetchImpl = globalThis.fetch } = {
       }
     },
 
-    async sendMessage({ messages, systemPrompt = '', model, stream = true, onChunk, signal, timeoutMs: overrideMs } = {}) {
+    async sendMessage({ messages, systemPrompt = '', model, stream = true, onChunk, signal, timeoutMs: overrideMs, maxTokens } = {}) {
       const ep = validateAiEndpoint(baseEndpoint);
       if (!ep.ok) throw new AiError('BAD_ENDPOINT', ep.reason, { provider: 'gemini' });
       if (!apiKey) throw new AiError('AUTH', 'Enter your Gemini API key in Settings → AI.', { provider: 'gemini' });
@@ -100,6 +100,9 @@ export function createGeminiAdapter(config, { fetchImpl = globalThis.fetch } = {
 
       const body = { contents: cleanMsgs };
       if (systemPrompt) body.systemInstruction = { parts: [{ text: systemPrompt }] };
+      if (Number.isFinite(maxTokens) && maxTokens > 0) {
+        body.generationConfig = { maxOutputTokens: Math.floor(maxTokens) };
+      }
 
       const useStream = Boolean(stream && onChunk);
       const url = useStream

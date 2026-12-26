@@ -8,7 +8,7 @@
 // - Stops immediately on navigation, tab detachment, stale references, or permission loss.
 // - Caps tool calls per assistant turn at MAX_TOOL_CALLS_PER_TURN (prevents infinite loops).
 import { MAX_TOOL_CALLS_PER_TURN } from './agent-tools.js';
-import { AGENT_AI_TIMEOUT_MS } from './provider-utils.js';
+import { AGENT_AI_TIMEOUT_MS, buildModelAttemptOrder, isFailoverEligibleError } from './provider-utils.js';
 
 const STOP_ON_ERROR_CODES = new Set([
   'STALE_REFERENCE',
@@ -77,6 +77,8 @@ export async function runBoundedToolTurn({
   messages,
   systemPrompt = '',
   model,
+  fallbackModels = [],
+  onFallback = () => {},
   maxCalls = MAX_TOOL_CALLS_PER_TURN,
   requestApproval = async () => false,
   onToolEvent = () => {},
@@ -87,19 +89,40 @@ export async function runBoundedToolTurn({
   const working = [...messages];
   const cap = Math.min(MAX_TOOL_CALLS_PER_TURN, Math.max(1, maxCalls));
   const fullSystem = `${systemPrompt}\n\n${buildToolSystemPrompt(registry)}`.trim();
+  const attemptOrder = buildModelAttemptOrder(model, fallbackModels);
+  let activeModel = model;
+
+  async function callWithFailover() {
+    const order = attemptOrder.length ? attemptOrder : [activeModel];
+    let lastErr = null;
+    for (let i = 0; i < order.length; i++) {
+      const m = order[i];
+      try {
+        const r = await adapter.sendMessage({
+          messages: working,
+          systemPrompt: fullSystem,
+          model: m,
+          stream: false,
+          timeoutMs: AGENT_AI_TIMEOUT_MS,
+          signal,
+        });
+        activeModel = r?.model || m;
+        return r;
+      } catch (err) {
+        lastErr = err;
+        const canRetry = !signal?.aborted && i < order.length - 1 && isFailoverEligibleError(err);
+        if (!canRetry) throw err;
+        try { onFallback({ fromModel: m, toModel: order[i + 1], reason: err?.message || err?.code || 'unavailable' }); } catch { /* ignore */ }
+      }
+    }
+    throw lastErr;
+  }
 
   for (let step = 0; step <= cap; step++) {
-    const res = await adapter.sendMessage({
-      messages: working,
-      systemPrompt: fullSystem,
-      model,
-      stream: false,
-      timeoutMs: AGENT_AI_TIMEOUT_MS,
-      signal,
-    });
+    const res = await callWithFailover();
     const call = parseStructuredToolCall(res.text);
     if (!call) {
-      return { text: res.text, tokens: res.tokens || 0, toolLog, stoppedOnLimit: false };
+      return { text: res.text, tokens: res.tokens || 0, model: res.model || activeModel, toolLog, stoppedOnLimit: false };
     }
     if (step === cap) {
       onToolEvent({ name: call.name, status: 'limit_reached', message: `Tool call limit (${cap}) reached.` });

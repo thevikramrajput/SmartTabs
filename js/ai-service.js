@@ -53,12 +53,19 @@ export function normalizeProviderProfile(raw = {}) {
   const allowLocalNetwork = Boolean(raw?.allowLocalNetwork);
   const customHeaders = sanitizeCustomHeaders(raw?.customHeaders || {});
   const timeoutMs = Number.isFinite(raw?.timeoutMs) && raw.timeoutMs >= 2000 ? Math.min(120_000, Math.round(raw.timeoutMs)) : DEFAULT_AI_TIMEOUT_MS;
+  const fallbackModels = [];
+  for (const fb of Array.isArray(raw?.fallbackModels) ? raw.fallbackModels : []) {
+    const s = String(fb || '').trim().slice(0, 120);
+    if (!s || s === model || fallbackModels.includes(s) || fallbackModels.length >= 5) continue;
+    fallbackModels.push(s);
+  }
   return {
     id,
     type,
     provider: type, // legacy alias
     label,
     model,
+    fallbackModels,
     endpoint,
     apiKey,
     allowLocalNetwork,
@@ -98,6 +105,7 @@ export function toPublicProviderSummary(cfg) {
     type: c.type,
     label: c.label,
     model: c.model,
+    fallbackModels: [...c.fallbackModels],
     endpoint: c.endpoint,
     hasApiKey: c.apiKey.length > 0 || hasEncrypted,
     encryptedAtRest: hasEncrypted || c.apiKey.length > 0,
