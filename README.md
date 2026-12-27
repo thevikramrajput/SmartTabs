@@ -40,6 +40,50 @@ To create a clean Web Store-ready archive from the workspace root:
 node scripts/pack-smarttabs.mjs SmartTabs-1.0.1.zip
 ```
 
+## How to Use SmartTabs
+
+- **Customize your workspace:** Open **Settings** (gear icon on the New Tab page) to switch between **Dark / Light / System** themes, pick an accent colour, choose a **New Tab Favicon**, and manage built-in or custom **3D Wallpaper Engine** photos behind the layered hero clock.
+- **Search & quick commands:** Use the centered search bar across `15` engines, or type slash commands for fast navigation and actions.
+- **App Dock & Modes:** Pin your favorite apps in the dock (`Bar` or `Drawer` layout) and organize up to `5` separate **Modes / Profiles** (e.g. Work, Chill, Dev).
+- **Widgets & Notes:** Hold and drag widgets anywhere on the grid to resize or rearrange (`16` widgets including To-do, World Clock, Pomodoro, Notes, Sticky Note, Calendar, Events ICS, GitHub, GitLab, Jira, Weather, Gmail Accounts, Projects, App Folder, Pinterest, and optional Spotify BYOSA). Press or open **`#notes`** for the full Notes overlay.
+- **Backup safety:** SmartTabs keeps your workspace data in Chrome storage. Sensitive credentials (AI API keys, recent models, AI chat threads, and Spotify session tokens) are **automatically excluded** from backup exports.
+
+## Set Up & Use the AI Agent (Google Gemini)
+
+The **SmartTabs AI Side Panel** is optional and off by default with zero background LLM calls. For fast, low-cost agentic browsing and widget tools, we recommend **Google Gemini** with model **`gemini-3.5-flash-lite`**.
+
+### 1. Get a Google Gemini API key
+
+1. Go to **[Google AI Studio](https://aistudio.google.com/apikey)** and sign in with your Google account.
+2. Click **Create API key** (choose or create a project if prompted).
+3. Copy the generated API key (it starts with `AIza...`). Keep it private — never share or commit it.
+
+### 2. Add the API key in SmartTabs
+
+1. Open a new tab and go to **Settings → AI** (or click **`Open Settings → AI`** inside the Side Panel).
+2. Select **Google Gemini** as the provider.
+3. Paste your API key into the **API Key** field.
+4. Set the **Model** to **`gemini-3.5-flash-lite`** *(recommended)*.
+5. *(Optional)* Click **Check available models** to test which models work with your key, then use **Backup / fallback models** (or **Auto-select best**) so SmartTabs automatically fails over if a model hits rate limits (`429`), timeouts, or `404`/`5xx` errors.
+6. Click **Save provider**, then **Test connection** to verify everything works.
+
+> **Security note:** Your API key is **encrypted at rest locally** using `AES-GCM-256` (`smarttabs-ai-vault` IndexedDB) and is **never** sent to SmartTabs servers or included in backup exports. It is only sent directly to Google's Gemini API in the `x-goog-api-key` header.
+
+*(Prefer another provider? OpenRouter, OpenAI-compatible APIs, LM Studio, Ollama, and custom OpenAI-compatible URLs are also supported under **Settings → AI** — see [`docs/AI_PROVIDER_SETUP.md`](docs/AI_PROVIDER_SETUP.md).)*
+
+### 3. Use the AI Side Panel & Agent
+
+1. Open the **SmartTabs AI Side Panel** from your Chrome extensions toolbar (pin SmartTabs for quick access).
+2. **Instant app opening:** Type simple commands like `open whatsapp`, `open youtube`, or `open github` to launch a site directly — agent-opened tabs are automatically attached for follow-up commands.
+3. **Attach tabs for context:** Click **`Attach tabs`** to explicitly share 1–5 open tabs (Chrome requests optional `tabs` permission and single-origin host access only when you attach). Click **`Inspect page`** anytime to view visible interactive elements.
+4. **Choose your mode:**
+   - **`Tools`** — lets the assistant call allowlisted SmartTabs widget tools (To-do, Notes, Pomodoro, Calendar, etc.) and safe browser actions.
+   - **`Agent`** — bounded multi-step **Plan → Execute → Verify → Recover** mode (up to `6` steps / `10` tool calls). Benign `LOW`-risk actions (`Play`, `Pause`, `Mute`, `Skip`, scrolling, same-origin links) run smoothly, and same-origin navigations auto-resume after clearing stale element references.
+   - **`Auto`** *(optional, off by default)* — auto-approves routine safe clicks, typing, and scrolling on explicitly attached tabs.
+5. **Control approvals easily:**
+   - When prompted for a routine browser action, click **`Approve once`** or **`Allow on <host> (session)`** to avoid repeated popups on that site (stored in memory only — cleared when the Side Panel closes or when you click **`Revoke trust`**).
+   - **Hard safety boundaries always remain enforced:** form submissions, payments/checkout, sending emails/messages/posts, deleting records/tasks, passwords/OTPs, file uploads/downloads, unpermitted cross-origin navigations, unattached tabs, and `spotify.com` are always blocked or require explicit confirmation.
+
 ## Privacy & Permissions
 
 SmartTabs core workspace features have **zero analytics, zero telemetry, and zero YouTube tracking**. Settings, notes, widgets, wallpapers, and local integration configs stay in your browser. The **optional Spotify BYOSA integration** routes through a separate hosted backend (`smarttabs-auth`) so Spotify secrets and tokens remain server-side; Spotify is **permanently isolated** from the AI Side Panel and all AI tools.
