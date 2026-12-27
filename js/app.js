@@ -9,7 +9,7 @@ import { buildSettings } from './settings-ui.js';
 import { uiConfirm, uiAlert } from './ui-dialog.js';
 import { createWidgetLayer, WIDGET_TYPES, isKnownWidget } from './widgets.js';
 import { createSearch, ENGINES } from './search.js';
-import { flip, exit, measure, play, reducedMotion } from './motion.js';
+import { flip, exit, measure, play, reducedMotion, attachRubberBand, attachSpotlight, positionSlidingPill, setOriginFromTrigger } from './motion.js';
 import { openNotes, listNotes, NOTES_ICON } from './notes.js';
 import { setClock24 } from './timefmt.js';
 import { loadGoogleAccounts } from './google-widget.js';
@@ -24,7 +24,7 @@ import {
   loadAiProviders, upsertAiProvider, deleteAiProvider, setActiveAiProvider,
   clearAiConfig, clearAiHistory, isAiConfigured, validateAiEndpoint,
   makeProviderId, sanitizeCustomHeaders, discoverProviderModels, testProviderConnection,
-  sendAiRequest,
+  sendAiRequest, loadRecentModels, recordRecentModel,
 } from './ai-service.js';
 import {
   buildOllamaOriginsGuide,
@@ -2797,16 +2797,18 @@ $('#showAdvanced').addEventListener('change', () => {
   save(); syncAdvanced(); settingsUI.refresh();
 });
 
-/* open / close: slides in from the right, slides back out; outside click closes */
+/* open / close: origin-aware expand out of the trigger button */
 function openSettings() {
   if (sdlg.open) return;
   setDrawer(false);
   settingsUI.refresh();
   sdlg.show();
+  setOriginFromTrigger(sdlg, $('#settingsBtn'));
   requestAnimationFrame(() => requestAnimationFrame(() => sdlg.classList.add('in')));
 }
 function closeSettings() {
   if (!sdlg.open || !sdlg.classList.contains('in')) return;
+  setOriginFromTrigger(sdlg, $('#settingsBtn'));
   sdlg.classList.remove('in');
   const done = () => { if (!sdlg.classList.contains('in')) sdlg.close(); };
   sdlg.addEventListener('transitionend', done, { once: true });
@@ -3740,6 +3742,9 @@ function renderAiProviderSettings(el) {
     let probeAbort = null;
     let showNonChat = false;
     let pickerOpen = false;
+    let pickerLoading = false;
+    let activeRowIdx = -1;
+    let recentModels = [];
     let ollamaGuideOpen = false;
     let draftFallbacks = [];
     const autoDiscoveredFor = new Set();
@@ -3788,7 +3793,7 @@ function renderAiProviderSettings(el) {
         <div class="ai-cfg-box">
           <div class="ai-warn" role="note">${AI_KEY_STORAGE_NOTICE}</div>
           <div class="ai-prov-bar">
-            <div class="ai-prov-list">${listHtml}</div>
+            <div class="ai-prov-list"><span class="ai-prov-pill" aria-hidden="true"></span>${listHtml}</div>
             <div class="ai-prov-bar-acts">
               <button type="button" class="btn sm ghost ai-add-prov">+ Add provider</button>
               <button type="button" class="btn sm primary ai-open-sp">Open Side Panel</button>
@@ -3802,19 +3807,21 @@ function renderAiProviderSettings(el) {
             </label>
             <label class="ai-cfg-lab">Display name
               <input type="text" class="s-input ai-label" maxlength="60" placeholder="My provider">
+              <span class="ai-field-msg ai-msg-label"></span>
             </label>
           </div>
           <div class="ai-model-section">
             <div class="ai-cfg-lab">Model identifier (searchable picker — manual typing supported)
               <div class="ai-model-combo">
-                <input type="text" class="s-input ai-model" maxlength="120" autocomplete="off" spellcheck="false" placeholder="Type or pick a model name">
-                <div class="ai-model-popover" hidden></div>
+                <input type="text" class="s-input ai-model" maxlength="120" autocomplete="off" spellcheck="false" role="combobox" aria-expanded="false" aria-autocomplete="list" placeholder="Type or pick a model name">
+                <div class="ai-model-popover" role="listbox" hidden></div>
               </div>
+              <span class="ai-field-msg ai-msg-model"></span>
             </div>
             <div class="ai-model-tools">
               <button type="button" class="btn sm ghost ai-discover-models">Load models</button>
               <button type="button" class="btn sm ghost ai-probe-models">Check available models</button>
-              <button type="button" class="btn sm ghost ai-autoselect-models" hidden>Auto-select best</button>
+              <button type="button" class="btn sm ghost ai-autoselect-models" disabled data-disabled-reason="Run Check available models first to find working models" title="Run Check available models first to find working models">Auto-select best</button>
               <label class="ai-nonchat-toggle">
                 <input type="checkbox" class="ai-show-nonchat"> Show non-chat models
               </label>
@@ -3826,6 +3833,7 @@ function renderAiProviderSettings(el) {
           </div>
           <label class="ai-cfg-lab">Endpoint URL (HTTPS remote; http://localhost allowed for local)
             <input type="url" class="s-input ai-ep" maxlength="300" placeholder="https://api.openai.com/v1">
+            <span class="ai-field-msg ai-msg-ep"></span>
           </label>
           <div class="ai-ollama-guide-slot"></div>
           <label class="ai-cfg-lab ai-lan-wrap">
@@ -3836,6 +3844,7 @@ function renderAiProviderSettings(el) {
               <input type="${showKey ? 'text' : 'password'}" class="s-input ai-key" autocomplete="off" spellcheck="false" placeholder="Stored locally only (excluded from backups)">
               <button type="button" class="btn sm ghost ai-toggle-key">${showKey ? 'Hide' : 'Show'}</button>
             </div>
+            <span class="ai-field-msg ai-msg-key"></span>
           </label>
           <label class="ai-cfg-lab ai-hdr-wrap" ${cur.type === 'custom' ? '' : 'hidden'}>Optional custom headers (JSON object, safe headers only)
             <input type="text" class="s-input ai-hdrs" autocomplete="off" spellcheck="false" placeholder='{"X-Custom-Header":"value"}'>
@@ -3848,7 +3857,13 @@ function renderAiProviderSettings(el) {
             <button type="button" class="btn sm primary ai-save-cfg">Save provider</button>
             <button type="button" class="btn sm ghost ai-set-active" ${isNew || cur.id === activeProviderId ? 'hidden' : ''}>Set active</button>
             <button type="button" class="btn sm ghost ai-test-cfg">Test connection</button>
-            <button type="button" class="btn sm danger-ghost ai-del-cfg" ${isNew ? 'hidden' : ''}>Delete</button>
+          </div>
+          <div class="ai-danger-zone" ${isNew ? 'hidden' : ''}>
+            <div class="ai-dz-text">
+              <span class="ai-dz-title">Danger zone</span>
+              <span class="ai-dz-sub">Permanently removes this provider profile and its encrypted API key.</span>
+            </div>
+            <button type="button" class="btn sm danger-ghost ai-del-cfg">Delete provider</button>
           </div>
         </div>`;
 
@@ -3868,6 +3883,64 @@ function renderAiProviderSettings(el) {
       const freeLlmWrap = el.querySelector('.ai-freellm-wrap');
       const hdrIn = el.querySelector('.ai-hdrs');
       const status = el.querySelector('.ai-cfg-status');
+      const msgLabel = el.querySelector('.ai-msg-label');
+      const msgModel = el.querySelector('.ai-msg-model');
+      const msgEp = el.querySelector('.ai-msg-ep');
+      const msgKey = el.querySelector('.ai-msg-key');
+      const provListEl = el.querySelector('.ai-prov-list');
+      const provPillEl = el.querySelector('.ai-prov-pill');
+
+      attachSpotlight(el, '.ai-cfg-box, .ai-backups-box, .ai-ollama-guide');
+      attachRubberBand(popover);
+
+      const syncProvPill = () => {
+        const sel = provListEl?.querySelector('.ai-prov-chip.is-selected');
+        if (sel && provPillEl) positionSlidingPill(provPillEl, sel, provListEl);
+        else if (provPillEl) provPillEl.style.opacity = '0';
+      };
+
+      const setMsg = (node, txt, kind = '') => {
+        if (!node) return;
+        node.textContent = txt || '';
+        node.className = `ai-field-msg${kind ? ` is-${kind}` : ''}`;
+      };
+
+      const validateFieldsInline = () => {
+        const p = AI_PROVIDERS[typeSel.value] || AI_PROVIDERS.openai;
+        const lbl = labelIn.value.trim();
+        setMsg(msgLabel, lbl ? 'Looks good' : 'Optional — defaults to provider name', lbl ? 'ok' : '');
+        const mdl = modelIn.value.trim();
+        setMsg(msgModel, mdl ? (isLikelyChatModel(mdl) ? 'Chat model ready' : 'Non-chat model — may not reply in chat') : 'Enter or pick a model name', mdl ? (isLikelyChatModel(mdl) ? 'ok' : 'warn') : 'warn');
+        const epVal = epIn.value.trim() || p.defaultEndpoint;
+        const epChk = validateAiEndpoint(epVal, { allowLocalNetwork: lanIn.checked });
+        setMsg(msgEp, epChk.ok ? 'Valid endpoint' : epChk.reason, epChk.ok ? 'ok' : 'err');
+        const keyVal = keyIn.value.trim();
+        if (p.needsKey) {
+          setMsg(msgKey, keyVal.length >= 8 ? 'Key ready (encrypted on save)' : 'API key required for this cloud provider', keyVal.length >= 8 ? 'ok' : 'err');
+        } else {
+          setMsg(msgKey, keyVal ? 'Optional key provided' : 'Optional — not required for local servers', 'ok');
+        }
+      };
+
+      let visibleRowIds = [];
+      const selectPrimaryModel = (id) => {
+        modelIn.value = id;
+        draftFallbacks = draftFallbacks.filter((x) => x !== id);
+        pickerOpen = false;
+        activeRowIdx = -1;
+        popover.hidden = true;
+        modelIn.setAttribute('aria-expanded', 'false');
+        recordRecentModel(cur.id, id).then((list) => { recentModels = list; }).catch(() => {});
+        renderBackups();
+        validateFieldsInline();
+      };
+
+      const updateFlipPlacement = () => {
+        const rect = modelIn.getBoundingClientRect();
+        const modal = el.closest('dialog.settings');
+        const modalBottom = modal ? modal.getBoundingClientRect().bottom : innerHeight;
+        popover.classList.toggle('is-flip-up', modalBottom - rect.bottom < 250 && rect.top > 260);
+      };
 
       typeSel.value = cur.type;
       labelIn.value = cur.label;
@@ -3951,34 +4024,74 @@ function renderAiProviderSettings(el) {
         const q = modelIn.value.trim().toLowerCase();
         const pool = filterChatModels(
           [
+            ...recentModels,
             ...(modelIn.value.trim() ? [modelIn.value.trim()] : []),
             ...draftFallbacks,
             ...discoveredModels,
           ],
           { includeNonChat: showNonChat }
         );
-        const filtered = q ? pool.filter((id) => id.toLowerCase().includes(q) || !discoveredModels.length) : pool;
+        const filtered = q && discoveredModels.length ? pool.filter((id) => id.toLowerCase().includes(q)) : pool;
         const workingCount = [...probeResults.values()].filter((r) => r.status === 'working').length;
-        autoBtn.hidden = workingCount === 0;
+        autoBtn.disabled = workingCount === 0;
+        if (workingCount === 0) {
+          autoBtn.dataset.disabledReason = 'Run Check available models first to find working models';
+          autoBtn.title = autoBtn.dataset.disabledReason;
+        } else {
+          delete autoBtn.dataset.disabledReason;
+          autoBtn.title = 'Select fastest working model as Primary and next working models as Backups';
+        }
 
+        modelIn.setAttribute('aria-expanded', String(pickerOpen));
         popover.hidden = !pickerOpen;
         if (!pickerOpen) return;
+        updateFlipPlacement();
         popover.replaceChildren();
+        visibleRowIds = [];
+
+        if (pickerLoading) {
+          for (let i = 0; i < 4; i++) {
+            const sk = document.createElement('div');
+            sk.className = 'ai-skeleton-row';
+            popover.append(sk);
+          }
+          return;
+        }
 
         if (!filtered.length) {
           const empty = document.createElement('div');
           empty.className = 'ai-mp-empty';
-          empty.textContent = discoveredModels.length
-            ? 'No matching models. Enable "Show non-chat models" or type a model ID manually.'
-            : 'Click "Load models" to discover available models, or type a model ID directly.';
+          const p = document.createElement('span');
+          p.textContent = discoveredModels.length
+            ? 'No matching models. Enable "Show non-chat models" or keep typing a model ID manually.'
+            : 'Discover models from your provider to see chat & working badges, or type a model ID directly.';
+          const btn = document.createElement('button');
+          btn.type = 'button';
+          btn.className = 'btn sm primary';
+          btn.textContent = 'Load models now';
+          btn.addEventListener('mousedown', (ev) => {
+            ev.preventDefault();
+            ev.stopPropagation();
+            runDiscovery({ manual: true });
+          });
+          empty.append(p, btn);
           popover.append(empty);
           return;
         }
 
         const primaryId = modelIn.value.trim();
-        for (const id of filtered.slice(0, 80)) {
+        const recentSet = new Set(recentModels);
+        const recentHits = filtered.filter((id) => recentSet.has(id));
+        const otherHits = filtered.filter((id) => !recentSet.has(id));
+
+        const appendRow = (id) => {
+          const rowIndex = visibleRowIds.length;
+          visibleRowIds.push(id);
           const row = document.createElement('div');
-          row.className = 'ai-mp-row';
+          row.className = `ai-mp-row${rowIndex === activeRowIdx ? ' is-active' : ''}`;
+          row.setAttribute('role', 'option');
+          row.setAttribute('aria-selected', String(id === primaryId));
+
           const main = document.createElement('div');
           main.className = 'ai-mp-main';
           const name = document.createElement('span');
@@ -3989,6 +4102,7 @@ function renderAiProviderSettings(el) {
           if (id === primaryId) badges.append(makeBadge('Primary', 'is-primary'));
           const fbIdx = draftFallbacks.indexOf(id);
           if (fbIdx >= 0) badges.append(makeBadge(`Backup #${fbIdx + 1}`, 'is-backup'));
+          if (recentSet.has(id)) badges.append(makeBadge('Recent', 'is-muted'));
           if (!isLikelyChatModel(id)) badges.append(makeBadge('Non-chat', 'is-muted'));
           const pr = probeResults.get(id);
           if (pr) {
@@ -4001,35 +4115,59 @@ function renderAiProviderSettings(el) {
 
           const acts = document.createElement('div');
           acts.className = 'ai-mp-acts';
-          const pBtn = document.createElement('button');
-          pBtn.type = 'button';
-          pBtn.className = 'btn sm ghost ai-mp-btn';
-          pBtn.textContent = id === primaryId ? 'Selected' : 'Use Primary';
-          pBtn.disabled = id === primaryId;
-          pBtn.addEventListener('mousedown', (ev) => {
-            ev.preventDefault();
-            modelIn.value = id;
-            draftFallbacks = draftFallbacks.filter((x) => x !== id);
-            pickerOpen = false;
-            popover.hidden = true;
-            renderBackups();
-          });
           const bBtn = document.createElement('button');
           bBtn.type = 'button';
           bBtn.className = 'btn sm ghost ai-mp-btn';
-          bBtn.textContent = fbIdx >= 0 ? 'Added' : '+ Backup';
-          bBtn.disabled = fbIdx >= 0 || id === primaryId || draftFallbacks.length >= 5;
-          bBtn.addEventListener('mousedown', (ev) => {
+          bBtn.textContent = fbIdx >= 0 ? 'Remove' : '+ Backup';
+          if (id === primaryId) {
+            bBtn.disabled = true;
+            bBtn.dataset.disabledReason = 'Primary model is already selected';
+            bBtn.title = bBtn.dataset.disabledReason;
+          } else if (fbIdx < 0 && draftFallbacks.length >= 5) {
+            bBtn.disabled = true;
+            bBtn.dataset.disabledReason = 'Maximum of 5 backup models reached';
+            bBtn.title = bBtn.dataset.disabledReason;
+          }
+          const toggleBackup = (ev) => {
             ev.preventDefault();
-            if (!draftFallbacks.includes(id) && id !== modelIn.value.trim() && draftFallbacks.length < 5) {
+            ev.stopPropagation();
+            if (id === modelIn.value.trim()) return;
+            if (draftFallbacks.includes(id)) {
+              draftFallbacks = draftFallbacks.filter((x) => x !== id);
+            } else if (draftFallbacks.length < 5) {
               draftFallbacks.push(id);
-              renderBackups();
-              renderPopover();
             }
-          });
-          acts.append(pBtn, bBtn);
+            renderBackups();
+            renderPopover();
+          };
+          bBtn.addEventListener('pointerdown', toggleBackup);
+          bBtn.addEventListener('mousedown', toggleBackup);
+          acts.append(bBtn);
+
+          const pickRow = (ev) => {
+            if (ev.target?.closest?.('.ai-mp-btn')) return;
+            ev.preventDefault();
+            selectPrimaryModel(id);
+          };
+          row.addEventListener('pointerdown', pickRow);
+          row.addEventListener('mousedown', pickRow);
           row.append(main, acts);
           popover.append(row);
+        };
+
+        if (recentHits.length) {
+          const h = document.createElement('div');
+          h.className = 'ai-mp-section-lbl';
+          h.textContent = 'Recently used';
+          popover.append(h);
+          recentHits.slice(0, 5).forEach(appendRow);
+        }
+        if (otherHits.length) {
+          const h = document.createElement('div');
+          h.className = 'ai-mp-section-lbl';
+          h.textContent = recentHits.length ? 'Available models' : 'Models';
+          popover.append(h);
+          otherHits.slice(0, 80).forEach(appendRow);
         }
       };
 
@@ -4133,6 +4271,9 @@ function renderAiProviderSettings(el) {
 
       const runDiscovery = async ({ manual = false } = {}) => {
         if (manual) {
+          pickerOpen = true;
+          pickerLoading = true;
+          renderPopover();
           status.classList.remove('err');
           status.textContent = 'Checking available models…';
         }
@@ -4141,6 +4282,7 @@ function renderAiProviderSettings(el) {
           const models = await discoverProviderModels(next);
           if (!el.isConnected) return;
           discoveredModels = models;
+          pickerLoading = false;
           const chatOnly = filterChatModels(models, { includeNonChat: false });
           if (chatOnly.length && !modelIn.value.trim()) modelIn.value = chatOnly[0];
           if (!draftFallbacks.length && chatOnly.length > 1) {
@@ -4153,9 +4295,11 @@ function renderAiProviderSettings(el) {
               ? `Found ${chatOnly.length} chat model(s) (${models.length} total).`
               : 'Connected, but no models were returned.';
           }
+          validateFieldsInline();
           renderPopover();
         } catch (e) {
           if (!el.isConnected) return;
+          pickerLoading = false;
           if (typeSel.value === 'ollama') {
             ollamaGuideOpen = true;
             renderOllamaGuide();
@@ -4164,16 +4308,57 @@ function renderAiProviderSettings(el) {
             status.classList.add('err');
             status.textContent = e?.message || 'Could not list models.';
           }
+          renderPopover();
         }
       };
 
       renderBackups();
       renderPopover();
       renderOllamaGuide();
+      validateFieldsInline();
+      requestAnimationFrame(syncProvPill);
+      loadRecentModels(cur.id).then((list) => {
+        recentModels = list;
+        if (pickerOpen) renderPopover();
+      }).catch(() => {});
 
-      modelIn.addEventListener('focus', () => { pickerOpen = true; renderPopover(); });
-      modelIn.addEventListener('input', () => { pickerOpen = true; renderPopover(); });
-      modelIn.addEventListener('blur', () => { setTimeout(() => { pickerOpen = false; popover.hidden = true; }, 160); });
+      labelIn.addEventListener('input', validateFieldsInline);
+      epIn.addEventListener('input', validateFieldsInline);
+      epIn.addEventListener('blur', validateFieldsInline);
+      lanIn.addEventListener('change', validateFieldsInline);
+      keyIn.addEventListener('input', validateFieldsInline);
+      keyIn.addEventListener('blur', validateFieldsInline);
+
+      modelIn.addEventListener('focus', () => { activeRowIdx = -1; pickerOpen = true; renderPopover(); });
+      modelIn.addEventListener('input', () => { activeRowIdx = -1; pickerOpen = true; validateFieldsInline(); renderPopover(); });
+      modelIn.addEventListener('keydown', (ev) => {
+        if (!pickerOpen && (ev.key === 'ArrowDown' || ev.key === 'ArrowUp')) {
+          pickerOpen = true;
+          renderPopover();
+          return;
+        }
+        if (!pickerOpen) return;
+        if (ev.key === 'ArrowDown') {
+          ev.preventDefault();
+          if (visibleRowIds.length) activeRowIdx = (activeRowIdx + 1) % visibleRowIds.length;
+          renderPopover();
+        } else if (ev.key === 'ArrowUp') {
+          ev.preventDefault();
+          if (visibleRowIds.length) activeRowIdx = (activeRowIdx - 1 + visibleRowIds.length) % visibleRowIds.length;
+          renderPopover();
+        } else if (ev.key === 'Enter' && activeRowIdx >= 0 && visibleRowIds[activeRowIdx]) {
+          ev.preventDefault();
+          selectPrimaryModel(visibleRowIds[activeRowIdx]);
+        } else if (ev.key === 'Escape') {
+          ev.preventDefault();
+          ev.stopPropagation();
+          pickerOpen = false;
+          activeRowIdx = -1;
+          popover.hidden = true;
+          modelIn.setAttribute('aria-expanded', 'false');
+        }
+      });
+      modelIn.addEventListener('blur', () => { setTimeout(() => { pickerOpen = false; popover.hidden = true; modelIn.setAttribute('aria-expanded', 'false'); }, 180); });
       nonChatCb.addEventListener('change', () => {
         showNonChat = nonChatCb.checked;
         pickerOpen = true;
@@ -4252,6 +4437,7 @@ function renderAiProviderSettings(el) {
           const chk = validateAiEndpoint(next.endpoint, { allowLocalNetwork: next.allowLocalNetwork });
           if (!chk.ok) { status.textContent = chk.reason; status.classList.add('err'); return; }
           const saved = await upsertAiProvider(next, { setActive: isNew || next.id === activeProviderId });
+          await recordRecentModel(next.id, next.model).catch(() => {});
           providers = saved.providers;
           activeProviderId = saved.activeProviderId;
           editId = next.id;

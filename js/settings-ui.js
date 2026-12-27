@@ -17,6 +17,8 @@
 //
 // `key` reads/writes ctx.settings()[key] and calls ctx.save(). `hint` may be a function.
 
+import { attachRubberBand, positionSlidingPill } from './motion.js';
+
 const CHEVRON = '<svg class="chev" viewBox="0 0 24 24" width="16" height="16" aria-hidden="true"><path fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" d="M9 6l6 6-6 6"/></svg>';
 const SEARCH_ICO = '<svg viewBox="0 0 24 24" width="14" height="14" aria-hidden="true"><g fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><circle cx="10.5" cy="10.5" r="6"/><path d="M15 15l4.5 4.5"/></g></svg>';
 const CLEAR_ICO = '<svg viewBox="0 0 24 24" width="12" height="12" aria-hidden="true"><path fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" d="M6 6l12 12M18 6L6 18"/></svg>';
@@ -24,7 +26,10 @@ const CLEAR_ICO = '<svg viewBox="0 0 24 24" width="12" height="12" aria-hidden="
 export function buildSettings(container, sections, ctx) {
   const refreshers = [];
   const open = new Set(ctx.openSections?.() || [sections[0]?.id]);
-  let activeId = sections[0]?.id || null;
+  const scrollCache = new Map();
+  let lastSavedTab = '';
+  try { lastSavedTab = sessionStorage.getItem('smarttabs:lastSettingsTab') || ''; } catch { /* ignore */ }
+  let activeId = (lastSavedTab && sections.some((s) => s.id === lastSavedTab)) ? lastSavedTab : (sections[0]?.id || null);
   let searchQuery = '';
   const text = (v) => (typeof v === 'function' ? v() : v) ?? '';
 
@@ -220,10 +225,15 @@ export function buildSettings(container, sections, ctx) {
   nav.setAttribute('role', 'tablist');
   nav.setAttribute('aria-label', 'Settings categories');
   nav.setAttribute('aria-orientation', 'vertical');
+  const navPill = document.createElement('span');
+  navPill.className = 'sp-nav-pill';
+  navPill.setAttribute('aria-hidden', 'true');
+  nav.append(navPill);
   sidebar.append(searchWrap, nav);
 
   const pane = document.createElement('div');
   pane.className = 'sp-pane';
+  attachRubberBand(pane);
   const noMatch = document.createElement('div');
   noMatch.className = 'sp-no-match';
   noMatch.textContent = 'No matching settings found.';
@@ -232,9 +242,17 @@ export function buildSettings(container, sections, ctx) {
   const sectionEls = new Map();
   const navBtns = new Map();
 
+  function syncNavPill() {
+    const activeBtn = navBtns.get(activeId);
+    if (activeBtn && !activeBtn.hidden) positionSlidingPill(navPill, activeBtn, nav);
+    else navPill.style.opacity = '0';
+  }
+
   function selectSection(id) {
     if (!sectionEls.has(id)) return;
+    if (activeId) scrollCache.set(activeId, pane.scrollTop);
     activeId = id;
+    try { sessionStorage.setItem('smarttabs:lastSettingsTab', id); } catch { /* ignore */ }
     for (const [sid, el] of sectionEls) {
       const on = sid === id;
       el.classList.toggle('is-active', on);
@@ -248,9 +266,10 @@ export function buildSettings(container, sections, ctx) {
       btn.setAttribute('aria-selected', String(sid === id));
       btn.tabIndex = sid === id ? 0 : -1;
     }
-    pane.scrollTop = 0;
+    const savedScroll = scrollCache.get(id) ?? 0;
+    pane.scrollTop = savedScroll;
     ctx.setOpenSections?.([id]);
-    requestAnimationFrame(() => tidyHints(pane));
+    requestAnimationFrame(() => { syncNavPill(); tidyHints(pane); });
   }
 
   function applyFilter() {
@@ -401,7 +420,9 @@ export function buildSettings(container, sections, ctx) {
   container.append(shell);
 
   // Keep open() reference unused warning away if passed
-  const initial = [...open].find((id) => sectionEls.has(id)) || sections[0]?.id;
+  const initial = (lastSavedTab && sectionEls.has(lastSavedTab))
+    ? lastSavedTab
+    : ([...open].find((id) => sectionEls.has(id)) || sections[0]?.id);
   if (initial) selectSection(initial);
 
   function refreshAll() {
@@ -414,10 +435,11 @@ export function buildSettings(container, sections, ctx) {
       if (firstBasic) selectSection(firstBasic.id);
     }
     if (searchQuery) applyFilter();
-    tidyHints(pane);
+    requestAnimationFrame(() => { syncNavPill(); tidyHints(pane); });
   }
   refreshAll();
   watchHints(pane);
+  try { new ResizeObserver(() => requestAnimationFrame(syncNavPill)).observe(nav); } catch { /* ignore */ }
   return { refresh: refreshAll, select: selectSection };
 }
 

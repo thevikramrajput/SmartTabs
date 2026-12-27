@@ -21,6 +21,8 @@ export const AI_PROVIDERS_KEY = 'ai:providers';
 export const AI_ACTIVE_PROVIDER_KEY = 'ai:activeProviderId';
 export const AI_HISTORY_KEY = 'ai:history';
 export const AI_THREADS_KEY = 'ai:threads';
+export const AI_RECENT_MODELS_KEY = 'ai:recentModels';
+export const AI_MAX_RECENT_MODELS = 5;
 export const AI_MAX_THREADS = 20;
 export const AI_TIMEOUT_MS = DEFAULT_AI_TIMEOUT_MS;
 export const AI_MAX_HISTORY = 40;
@@ -369,4 +371,27 @@ export async function discoverProviderModels(config, { signal, fetchImpl = globa
 export async function testProviderConnection(config, { signal, fetchImpl = globalThis.fetch } = {}) {
   const adapter = createProviderAdapter(normalizeProviderProfile(config), { fetchImpl });
   return adapter.checkConnection({ model: config?.model, signal });
+}
+
+export async function loadRecentModels(providerId = '', st = store) {
+  const got = await st.get(AI_RECENT_MODELS_KEY);
+  const map = got?.[AI_RECENT_MODELS_KEY];
+  if (!map || typeof map !== 'object' || Array.isArray(map)) return [];
+  const key = String(providerId || '').trim();
+  const list = Array.isArray(map[key]) ? map[key] : [];
+  return list.filter((m) => typeof m === 'string' && m.trim()).slice(0, AI_MAX_RECENT_MODELS);
+}
+
+export async function recordRecentModel(providerId, modelId, st = store) {
+  const key = String(providerId || '').trim();
+  const m = String(modelId || '').trim().slice(0, 120);
+  if (!key || !m) return [];
+  const got = await st.get(AI_RECENT_MODELS_KEY);
+  const prev = got?.[AI_RECENT_MODELS_KEY];
+  const map = prev && typeof prev === 'object' && !Array.isArray(prev) ? { ...prev } : {};
+  const list = Array.isArray(map[key]) ? map[key].filter((x) => typeof x === 'string' && x !== m) : [];
+  const next = [m, ...list].slice(0, AI_MAX_RECENT_MODELS);
+  map[key] = next;
+  await st.set({ [AI_RECENT_MODELS_KEY]: map });
+  return next;
 }

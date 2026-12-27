@@ -38,6 +38,7 @@ import {
 } from './ai/tab-context.js';
 import { runBoundedToolTurn } from './ai/tool-loop.js';
 import { applyTheme, watchSystemTheme } from './theme.js';
+import { attachRubberBand, attachSpotlight } from './motion.js';
 import { createWidgetToolRegistry } from './ai/widget-tools.js';
 
 const $ = (id) => document.getElementById(id);
@@ -517,8 +518,26 @@ function renderInspectionPanel() {
 
 function renderSharedTabs() {
   sharedTabsList.replaceChildren();
-  inspectPageBtn.disabled = !selectedTabs.length;
-  if (chipCompare) chipCompare.disabled = selectedTabs.length < 2;
+  const hasTabs = selectedTabs.length > 0;
+  inspectPageBtn.disabled = !hasTabs;
+  if (!hasTabs) {
+    inspectPageBtn.dataset.disabledReason = 'Attach a tab first to inspect page elements';
+    inspectPageBtn.title = 'Attach a tab first to inspect page elements';
+  } else {
+    delete inspectPageBtn.dataset.disabledReason;
+    inspectPageBtn.title = 'Inspect visible interactive elements on the active attached tab';
+  }
+  if (chipCompare) {
+    const canCompare = selectedTabs.length >= 2;
+    chipCompare.disabled = !canCompare;
+    if (!canCompare) {
+      chipCompare.dataset.disabledReason = 'Attach at least 2 tabs to compare them';
+      chipCompare.title = 'Attach at least 2 tabs to compare them';
+    } else {
+      delete chipCompare.dataset.disabledReason;
+      chipCompare.title = 'Compare the attached tabs side by side';
+    }
+  }
   if (!selectedTabs.length) {
     sharedTabsBar.hidden = true;
     pickTabsBtn.textContent = 'Attach tabs';
@@ -710,7 +729,18 @@ function stopActiveRequests() {
 }
 
 function setRunning(running, label = 'Streaming…') {
-  sendBtn.disabled = running || !isAiConfigured(activeProvider());
+  const configured = isAiConfigured(activeProvider());
+  sendBtn.disabled = running || !configured;
+  if (running) {
+    sendBtn.dataset.disabledReason = 'Wait for the current response to finish or click Stop';
+    sendBtn.title = sendBtn.dataset.disabledReason;
+  } else if (!configured) {
+    sendBtn.dataset.disabledReason = 'Configure a provider in Settings → AI to send messages';
+    sendBtn.title = sendBtn.dataset.disabledReason;
+  } else {
+    delete sendBtn.dataset.disabledReason;
+    sendBtn.title = 'Send message (Enter)';
+  }
   stopBtn.hidden = !running;
   composerMeta.textContent = running ? label : 'Local session only';
 }
@@ -733,6 +763,8 @@ function syncProviderUi() {
     modelBadge.hidden = true;
     statusEl.textContent = 'Configure a provider in Settings → AI';
     sendBtn.disabled = true;
+    sendBtn.dataset.disabledReason = 'Configure a provider in Settings → AI to send messages';
+    sendBtn.title = sendBtn.dataset.disabledReason;
     syncEmptyState(false);
     return;
   }
@@ -1360,6 +1392,8 @@ chrome?.storage?.onChanged?.addListener?.((changes, area) => {
 });
 
 syncThemeFromStorage();
+attachRubberBand(messagesEl);
+attachSpotlight(quickChips, '.sp-chip');
 refreshDockAppsCache();
 renderSharedTabs();
 refreshTabPermissionStates();
@@ -1392,11 +1426,20 @@ chrome?.storage?.onChanged?.addListener?.((changes, area) => {
 threadsBtn.addEventListener('click', async () => {
   const show = threadsPanel.hidden;
   if (show) {
+    threadsPanel.hidden = false;
+    threadsBtn.setAttribute('aria-expanded', 'true');
+    threadsList.replaceChildren();
+    for (let i = 0; i < 3; i++) {
+      const sk = document.createElement('div');
+      sk.className = 'sp-skeleton-row';
+      threadsList.append(sk);
+    }
     threads = await loadAiThreads().catch(() => []);
     renderThreadsList();
+    return;
   }
-  threadsPanel.hidden = !show;
-  threadsBtn.setAttribute('aria-expanded', String(show));
+  threadsPanel.hidden = true;
+  threadsBtn.setAttribute('aria-expanded', 'false');
 });
 threadsCloseBtn.addEventListener('click', () => {
   threadsPanel.hidden = true;
