@@ -2577,7 +2577,7 @@ const SETTINGS = [
       },
       {
         type: 'buttons', label: 'Clear Spotify session',
-        hint: 'Disconnects and clears the SmartTabs session, backend URL and cached Spotify data from this device (excluded from backups). See docs/PHASE4_BACKEND_SETUP.md.',
+        hint: 'Disconnects and clears the SmartTabs session, backend URL and cached Spotify data from this device (excluded from backups).',
         buttons: [{
           label: 'Disconnect & clear', kind: 'danger',
           onClick: async () => {
@@ -2635,7 +2635,7 @@ const SETTINGS = [
       {
         type: 'buttons', label: 'AI data & privacy',
         when: () => !!state.settings.aiEnabled,
-        hint: 'API keys stay in local browser storage (excluded from backups). See docs/AI_PRIVACY_AND_SECURITY.md.',
+        hint: 'API keys stay in local browser storage (excluded from backups).',
         buttons: [
           {
             label: 'Clear history',

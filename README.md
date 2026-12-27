@@ -23,8 +23,6 @@
 - **Workspace & Core Features (Phases 1–5):** SmartTabs branding & icon set (`16/32/48/128`), Dark/Light/System themes + accent colours, layered hero clock behind built-in & custom **3D Wallpaper Engine** photos, unified search bar (`15` engines + slash commands), App Dock (`Bar`/`Drawer`), up to `5` Modes/Profiles, Hold & Drag widget grid, customizable **New Tab Favicon**, and **16 widgets** (To-do, World Clock, App Folder, Pinterest, Pomodoro, Notes + `#notes` overlay, Sticky Note/Quick Capture, Calendar, Events ICS, GitHub, Weather, GitLab, Jira, Gmail Accounts, Projects, and optional Spotify BYOSA).
 - **Optional SmartTabs AI Side Panel (Phases 4.5B–4.5E & Phase 5+):** Disabled / opt-in by default with zero background LLM calls. Supports **6 provider types** (OpenAI-compatible, Google Gemini, OpenRouter, Ollama, LM Studio, Custom OpenAI-compatible URL), **AES-GCM-256 encrypted local API key vault** (`smarttabs-ai-vault` IndexedDB), automatic **fallback/backup models**, live model availability checking + built-in **Ollama setup guide**, an enlarged Settings modal with a searchable opaque model picker & recent models (`ai:recentModels`, backup-excluded), tactile motion (respecting `prefers-reduced-motion`), Dark & Light theme sync, first-run `Open Settings → AI` onboarding, local conversation threads (`ai:threads`, backup-excluded), pure-DOM safe Markdown, instant `open <app/site>` fast-path with auto-attach for agent-opened tabs, **Agent Task Mode** (bounded Plan → Execute → Verify → Recover with same-origin navigation auto-resume), **30 allowlisted tools** (`21` widget + `9` safe browser actions), smarter **`LOW`-risk classification** for benign media/navigation controls, memory-only **session site trust** (`Allow on <host> (session)` / `Revoke trust`), and opt-in **`Auto`** mode for routine safe actions — while keeping destructive/sensitive actions, form submissions, and unpermitted cross-origin navigations strictly gated.
 
-See [`docs/INSTALLATION.md`](docs/INSTALLATION.md), [`docs/PRIVACY.md`](docs/PRIVACY.md), [`docs/AI_PROVIDER_SETUP.md`](docs/AI_PROVIDER_SETUP.md), [`docs/AI_PRIVACY_AND_SECURITY.md`](docs/AI_PRIVACY_AND_SECURITY.md), [`docs/CHANGELOG.md`](docs/CHANGELOG.md), and [`docs/RELEASE_CHECKLIST.md`](docs/RELEASE_CHECKLIST.md).
-
 ## Install in Chrome (Load unpacked)
 
 1. **[Download SmartTabs ZIP (v1.0.1)](https://github.com/thevikramrajput/SmartTabs/archive/refs/heads/main.zip)** and extract it to a permanent folder.
@@ -69,7 +67,7 @@ The **SmartTabs AI Side Panel** is optional and off by default with zero backgro
 
 > **Security note:** Your API key is **encrypted at rest locally** using `AES-GCM-256` (`smarttabs-ai-vault` IndexedDB) and is **never** sent to SmartTabs servers or included in backup exports. It is only sent directly to Google's Gemini API in the `x-goog-api-key` header.
 
-*(Prefer another provider? OpenRouter, OpenAI-compatible APIs, LM Studio, Ollama, and custom OpenAI-compatible URLs are also supported under **Settings → AI** — see [`docs/AI_PROVIDER_SETUP.md`](docs/AI_PROVIDER_SETUP.md).)*
+*(Prefer another provider? OpenRouter, OpenAI-compatible APIs, LM Studio, Ollama, and custom OpenAI-compatible URLs are also supported under **Settings → AI**.)*
 
 ### 3. Use the AI Side Panel & Agent
 
