@@ -33,6 +33,7 @@ import {
   isEligibleTabUrl,
   listEligibleBrowserTabs,
   redactTabErrorMessage,
+  requestOriginPermissionNow,
   upsertAttachedTab,
 } from './ai/tab-context.js';
 import { runBoundedToolTurn } from './ai/tool-loop.js';
@@ -161,6 +162,7 @@ async function attachAgentOpenedTab(tabInfo, { fromAsyncTurn = false } = {}) {
     url: tabInfo.url,
     snapshot,
     agentOpened: true,
+    permissionGranted: Boolean(hasPerm),
     permissionPending: !hasPerm,
   };
   const { tabs, evictedTabIds, attached } = upsertAttachedTab(selectedTabs, entry, MAX_SELECTED_TABS);
@@ -185,30 +187,51 @@ function showPendingOriginGrantCard(tab) {
   renderAllMessages();
 }
 
-async function grantTabOriginAndRefresh(tabId, origin) {
-  const granted = await ensureTabOriginPermission(origin, { request: true }).catch(() => false);
-  if (!granted) {
-    showError(`Access to ${origin} was not granted.`);
-    return false;
-  }
-  const target = selectedTabs.find((t) => t.id === tabId);
-  if (target) {
-    target.permissionPending = false;
-    try {
-      const snap = await extractTabSnapshot(target.id, { permsApi: globalThis.chrome?.permissions, origin: target.origin });
-      if (snap) {
-        target.snapshot = snap;
-        target.title = snap.title || target.title;
+function grantTabOriginAndRefresh(tabId, origin) {
+  // MUST invoke chrome.permissions.request synchronously on line 1 (zero awaits before it!)
+  const permPromise = requestOriginPermissionNow(origin);
+  return permPromise.then(async (granted) => {
+    if (!granted) {
+      showError(`Access to ${origin} was not granted.`);
+      const target = selectedTabs.find((t) => t.id === tabId);
+      if (target && !messages.some((m) => m.role === 'permission' && m.origin === origin)) {
+        showPendingOriginGrantCard(target);
       }
-    } catch { /* ignore */ }
-    defaultTargetTabId = target.id;
-    latestInspectionTabId = target.id;
+      return false;
+    }
+    const target = selectedTabs.find((t) => t.id === tabId);
+    if (target) {
+      target.permissionGranted = true;
+      target.permissionPending = false;
+      try {
+        const snap = await extractTabSnapshot(target.id, { permsApi: globalThis.chrome?.permissions, origin: target.origin });
+        if (snap) {
+          target.snapshot = snap;
+          target.title = snap.title || target.title;
+        }
+      } catch { /* ignore */ }
+      defaultTargetTabId = target.id;
+      latestInspectionTabId = target.id;
+    }
+    messages = messages.filter((m) => !(m.role === 'permission' && m.origin === origin));
+    showError('');
+    renderSharedTabs();
+    renderAllMessages();
+    return true;
+  });
+}
+
+function refreshTabPermissionStates() {
+  for (const tab of selectedTabs) {
+    ensureTabOriginPermission(tab.origin, { request: false })
+      .then((has) => {
+        const changed = tab.permissionGranted !== has || tab.permissionPending !== !has;
+        tab.permissionGranted = has;
+        tab.permissionPending = !has;
+        if (changed) renderSharedTabs();
+      })
+      .catch(() => {});
   }
-  messages = messages.filter((m) => !(m.role === 'permission' && m.origin === origin));
-  showError('');
-  renderSharedTabs();
-  renderAllMessages();
-  return true;
 }
 
 registerBrowserActionTools({
@@ -622,31 +645,58 @@ function requestToolApproval({ name, mode, riskCategory, summary, args, preview,
   });
 }
 
-async function handleInspectAttachedTab() {
+function handleInspectAttachedTab() {
   const target = getAttachedTab();
   if (!target) {
     showError('Attach an eligible tab first using "Attach tabs".');
     return;
   }
+  // Synchronous MV3 user-gesture permission request BEFORE any await!
+  const permPromise = target.permissionGranted === true
+    ? Promise.resolve(true)
+    : requestOriginPermissionNow(target.origin);
   showError('');
   inspectPageBtn.disabled = true;
-  try {
-    const out = await toolRegistry.invoke('page_inspect', { tabId: target.id });
-    if (!out.ok) {
-      latestInspectionTabId = target.id;
-      inspectionStatusLabel = out.error?.code === 'TAB_DETACHED' ? 'DETACHED' : 'STALE';
+  return permPromise.then(async (granted) => {
+    try {
+      if (!granted) {
+        target.permissionGranted = false;
+        target.permissionPending = true;
+        renderSharedTabs();
+        if (!messages.some((m) => m.role === 'permission' && m.origin === target.origin)) {
+          showPendingOriginGrantCard(target);
+        }
+        showError(`Host permission not granted for ${target.origin}. Click "Grant access" on the tab chip.`);
+        return;
+      }
+      target.permissionGranted = true;
+      target.permissionPending = false;
+      renderSharedTabs();
+      const out = await toolRegistry.invoke('page_inspect', { tabId: target.id });
+      if (!out.ok) {
+        latestInspectionTabId = target.id;
+        inspectionStatusLabel = out.error?.code === 'TAB_DETACHED' ? 'DETACHED' : 'STALE';
+        renderInspectionPanel();
+        if (out.error?.code === 'PERMISSION_DENIED') {
+          target.permissionGranted = false;
+          target.permissionPending = true;
+          renderSharedTabs();
+          if (!messages.some((m) => m.role === 'permission' && m.origin === target.origin)) {
+            showPendingOriginGrantCard(target);
+          }
+        }
+        showError(out.error?.message || 'Page inspection failed.');
+        return;
+      }
+      latestInspectionTabId = out.data.tabId;
+      inspectionStatusLabel = 'FRESH';
       renderInspectionPanel();
-      showError(out.error?.message || 'Page inspection failed.');
-      return;
+    } catch (err) {
+      showError(String(err?.message || 'Page inspection failed.'));
+    } finally {
+      inspectPageBtn.disabled = !selectedTabs.length;
     }
-    latestInspectionTabId = out.data.tabId;
-    inspectionStatusLabel = 'FRESH';
-    renderInspectionPanel();
-  } catch (err) {
-    showError(String(err?.message || 'Page inspection failed.'));
-  } finally {
-    inspectPageBtn.disabled = !selectedTabs.length;
-  }
+  });
 }
 
 function stopActiveRequests() {
@@ -808,44 +858,57 @@ async function openTabPicker() {
   }
 }
 
-async function applyTabPickerSelection() {
+function applyTabPickerSelection() {
   const checkedIds = [...tabPickerList.querySelectorAll('input:checked')]
     .map((el) => Number(el.value))
     .slice(0, MAX_SELECTED_TABS);
 
   const prevById = new Map(selectedTabs.map((t) => [t.id, t]));
   const availById = new Map(availableTabs.map((t) => [t.id, t]));
-  const next = [];
-  const failures = [];
 
+  // Kick off ALL single-origin permission requests SYNCHRONOUSLY before ANY await (MV3 gesture rule!)
+  const permPromises = new Map();
   for (const id of checkedIds) {
-    if (prevById.has(id)) {
-      next.push(prevById.get(id));
-      continue;
-    }
+    if (prevById.has(id)) continue;
     const meta = availById.get(id);
-    if (!meta) continue;
-    try {
-      const originAllowed = await ensureTabOriginPermission(meta.origin, { request: true });
-      if (!originAllowed) {
-        failures.push(`${meta.origin || 'tab'}: host permission denied (click Attach tabs to retry)`);
+    if (meta?.origin) {
+      permPromises.set(id, requestOriginPermissionNow(meta.origin));
+    }
+  }
+
+  return (async () => {
+    const next = [];
+    const failures = [];
+    for (const id of checkedIds) {
+      if (prevById.has(id)) {
+        next.push(prevById.get(id));
         continue;
       }
-      const snapshot = await extractTabSnapshot(id, { permsApi: globalThis.chrome?.permissions, origin: meta.origin });
-      next.push({ ...meta, snapshot });
-    } catch (err) {
-      failures.push(`${meta.origin || 'tab'}: ${redactTabErrorMessage(err?.message || 'unreadable')}`);
+      const meta = availById.get(id);
+      if (!meta) continue;
+      try {
+        const originAllowed = await (permPromises.get(id) || Promise.resolve(false));
+        if (!originAllowed) {
+          failures.push(`${meta.origin || 'tab'}: host permission denied (click Grant access or Attach tabs to retry)`);
+          next.push({ ...meta, snapshot: { title: meta.title || meta.origin, url: meta.url, origin: meta.origin, headings: [], text: '' }, permissionGranted: false, permissionPending: true });
+          continue;
+        }
+        const snapshot = await extractTabSnapshot(id, { permsApi: globalThis.chrome?.permissions, origin: meta.origin });
+        next.push({ ...meta, snapshot, permissionGranted: true, permissionPending: false });
+      } catch (err) {
+        failures.push(`${meta.origin || 'tab'}: ${redactTabErrorMessage(err?.message || 'unreadable')}`);
+      }
     }
-  }
 
-  selectedTabs = next;
-  defaultTargetTabId = next.length ? next[next.length - 1].id : null;
-  renderSharedTabs();
-  if (failures.length) {
-    showError(`Some tabs could not be read: ${failures.join('; ')}`);
-  }
-  tabPickerModal.hidden = true;
-  pickTabsBtn.focus();
+    selectedTabs = next;
+    defaultTargetTabId = next.length ? next[next.length - 1].id : null;
+    renderSharedTabs();
+    if (failures.length) {
+      showError(`Some tabs could not be read: ${failures.join('; ')}`);
+    }
+    tabPickerModal.hidden = true;
+    pickTabsBtn.focus();
+  })();
 }
 
 async function refreshDockAppsCache() {
@@ -864,78 +927,121 @@ async function refreshDockAppsCache() {
   }
 }
 
-async function handleSend() {
+const PAGE_INTERACTION_INTENT_RE = /\b(click|play|open|watch|video|videos|search|fill|type|scroll|select|tap|press|hit|next|pause|start|submit|button|link|page|tab|read|extract|find|inspect|list|2nd|second|1st|first|3rd|third)\b/i;
+
+function handleSend() {
   const text = promptInput.value.trim();
   if (!text) return;
 
-  // IMPORTANT (MV3 user gesture): resolve instant open synchronously BEFORE any await!
+  // CRITICAL (Chrome MV3 user gesture): invoke chrome.permissions.request SYNCHRONOUSLY before ANY await!
   const quickOpen = resolveInstantOpenCommand(text, { apps: cachedDockApps });
-  if (quickOpen) {
-    showError('');
-    promptInput.value = '';
-    messages.push({ role: 'user', text });
-    if (quickOpen.blocked) {
-      messages.push({ role: 'assistant', text: quickOpen.reason, model: 'SmartTabs' });
+  let quickPermPromise = null;
+  if (quickOpen && !quickOpen.blocked) {
+    let targetOrigin = '';
+    try { targetOrigin = new URL(quickOpen.url).origin; } catch { /* ignore */ }
+    if (targetOrigin) quickPermPromise = requestOriginPermissionNow(targetOrigin);
+  }
+  const activeTabSync = getAttachedTab();
+  const pendingTabPermPromise = (!quickOpen && activeTabSync && activeTabSync.permissionGranted === false)
+    ? requestOriginPermissionNow(activeTabSync.origin)
+    : null;
+
+  return (async () => {
+    if (quickOpen) {
+      showError('');
+      promptInput.value = '';
+      messages.push({ role: 'user', text });
+      if (quickOpen.blocked) {
+        messages.push({ role: 'assistant', text: quickOpen.reason, model: 'SmartTabs' });
+        renderAllMessages();
+        await persistActiveThread();
+        return;
+      }
+      const permGranted = quickPermPromise ? Boolean(await quickPermPromise) : false;
+      const out = await toolRegistry.invoke(
+        'browser_open_url',
+        { url: quickOpen.url, label: quickOpen.label },
+        { context: { permissionGranted: permGranted } }
+      );
+      if (out.ok) {
+        const attachNote = out.data?.autoAttached
+          ? (permGranted ? ' · attached & ready for follow-up' : ' · attached (grant access to inspect)')
+          : '';
+        messages.push({ role: 'tool', event: { name: 'browser_open_url', status: 'done', summary: `Opened ${quickOpen.label}${attachNote}`, outcome: out } });
+        messages.push({ role: 'assistant', text: `Opened **${quickOpen.label}** (${quickOpen.url})${attachNote}`, model: 'SmartTabs' });
+      } else {
+        messages.push({ role: 'assistant', text: out.error?.message || `Could not open ${quickOpen.label}.`, model: 'SmartTabs' });
+      }
       renderAllMessages();
       await persistActiveThread();
       return;
     }
-    // Request single-origin permission right inside the live Send/Enter user gesture!
-    let targetOrigin = '';
-    try { targetOrigin = new URL(quickOpen.url).origin; } catch { /* ignore */ }
-    const permGranted = targetOrigin
-      ? await ensureTabOriginPermission(targetOrigin, { request: true }).catch(() => false)
-      : false;
-    const out = await toolRegistry.invoke(
-      'browser_open_url',
-      { url: quickOpen.url, label: quickOpen.label },
-      { context: { permissionGranted: permGranted } }
-    );
-    if (out.ok) {
-      const attachNote = out.data?.autoAttached
-        ? (permGranted ? ' · attached & ready for follow-up' : ' · attached (grant access to inspect)')
-        : '';
-      messages.push({ role: 'tool', event: { name: 'browser_open_url', status: 'done', summary: `Opened ${quickOpen.label}${attachNote}`, outcome: out } });
-      messages.push({ role: 'assistant', text: `Opened **${quickOpen.label}** (${quickOpen.url})${attachNote}`, model: 'SmartTabs' });
-    } else {
-      messages.push({ role: 'assistant', text: out.error?.message || `Could not open ${quickOpen.label}.`, model: 'SmartTabs' });
+
+    if (pendingTabPermPromise && activeTabSync) {
+      const granted = Boolean(await pendingTabPermPromise);
+      activeTabSync.permissionGranted = granted;
+      activeTabSync.permissionPending = !granted;
+      if (granted) {
+        messages = messages.filter((m) => !(m.role === 'permission' && m.origin === activeTabSync.origin));
+      } else if (!messages.some((m) => m.role === 'permission' && m.origin === activeTabSync.origin)) {
+        showPendingOriginGrantCard(activeTabSync);
+      }
+      renderSharedTabs();
     }
-    renderAllMessages();
-    await persistActiveThread();
-    return;
-  }
 
-  // On any follow-up message while the user gesture is active, upgrade pending agent-opened tab permission!
-  const pendingTab = [...selectedTabs].reverse().find((t) => t.agentOpened && t.permissionPending);
-  if (pendingTab) {
-    await grantTabOriginAndRefresh(pendingTab.id, pendingTab.origin);
-  }
+    // Unify Agent + Tools: Agent ALWAYS implies Tools and routes through orchestrator.js
+    const isAgent = Boolean(agentModeToggle.checked);
+    if (isAgent && !toolsToggle.checked) toolsToggle.checked = true;
+    const useTools = Boolean(toolsToggle.checked || isAgent);
 
-  const prov = activeProvider();
-  if (!isAiConfigured(prov)) {
-    showError('Configure an AI provider in Settings → AI before sending.');
-    return;
-  }
-  showError('');
-  promptInput.value = '';
+    const prov = activeProvider();
+    if (!isAiConfigured(prov)) {
+      showError('Configure an AI provider in Settings → AI before sending.');
+      return;
+    }
+    showError('');
+    promptInput.value = '';
 
-  const myConvId = conversationId;
-  const priorChat = messages
-    .filter((m) => m.role === 'user' || m.role === 'assistant')
-    .concat([{ role: 'user', text }])
-    .slice(-12);
+    const myConvId = conversationId;
+    const priorChat = messages
+      .filter((m) => m.role === 'user' || m.role === 'assistant')
+      .concat([{ role: 'user', text }])
+      .slice(-12);
 
-  messages.push({ role: 'user', text });
-  const tabContext = buildSelectedTabsContext(selectedTabs.map((t) => t.snapshot));
-  const latestInsp = latestInspectionTabId !== null ? refStore.getInspection(latestInspectionTabId) : null;
-  const domContext = latestInsp && !latestInsp.stale ? formatPerceptionForModel(latestInsp) : '';
-  const combinedSystem = [SYSTEM_PROMPT, tabContext, domContext].filter(Boolean).join('\n\n');
+    messages.push({ role: 'user', text });
 
-  if (toolsToggle.checked || agentModeToggle.checked) {
+    // Auto-inspect active attached tab (<30s freshness) before Turn 1 so LLM sees live element refs immediately!
+    let latestInsp = latestInspectionTabId !== null ? refStore.getInspection(latestInspectionTabId) : null;
+    const activeTab = getAttachedTab();
+    const isFresh = Boolean(latestInsp && !latestInsp.stale && (Date.now() - (latestInsp.createdAt || 0) < 30_000));
+    if (useTools && activeTab && activeTab.permissionGranted === true && PAGE_INTERACTION_INTENT_RE.test(text) && !isFresh) {
+      try {
+        const autoOut = await toolRegistry.invoke('page_inspect', { tabId: activeTab.id });
+        if (autoOut.ok) {
+          latestInspectionTabId = autoOut.data.tabId;
+          inspectionStatusLabel = 'FRESH';
+          latestInsp = refStore.getInspection(autoOut.data.tabId);
+          renderInspectionPanel();
+          messages.push({ role: 'tool', event: { name: 'page_inspect', status: 'done', summary: `Auto-inspected ${activeTab.title || activeTab.origin}`, outcome: autoOut } });
+        } else if (autoOut.error?.code === 'PERMISSION_DENIED') {
+          activeTab.permissionGranted = false;
+          activeTab.permissionPending = true;
+          renderSharedTabs();
+          if (!messages.some((m) => m.role === 'permission' && m.origin === activeTab.origin)) {
+            showPendingOriginGrantCard(activeTab);
+          }
+        }
+      } catch { /* non-fatal; LLM can still retry page_inspect */ }
+    }
+
+    const tabContext = buildSelectedTabsContext(selectedTabs.map((t) => t.snapshot));
+    const domContext = latestInsp && !latestInsp.stale ? formatPerceptionForModel(latestInsp) : '';
+    const combinedSystem = [SYSTEM_PROMPT, tabContext, domContext].filter(Boolean).join('\n\n');
+
+    if (useTools) {
     const ctrl = new AbortController();
     activeToolAbort = ctrl;
     renderAllMessages();
-    const isAgent = agentModeToggle.checked;
     setRunning(true, isAgent ? 'Running agent plan…' : 'Running with tools…');
 
     const pendingAssistant = { role: 'assistant', text: '', model: prov.model || prov.type, streaming: true };
@@ -953,6 +1059,7 @@ async function handleSend() {
           systemPrompt: combinedSystem,
           model: prov.model,
           fallbackModels: prov.fallbackModels || [],
+          context: { hasAttachedTab: Boolean(activeTab) },
           onFallback: ({ fromModel, toModel }) => {
             if (myConvId !== conversationId) return;
             pendingAssistant.model = toModel;
@@ -987,6 +1094,7 @@ async function handleSend() {
           systemPrompt: combinedSystem,
           model: prov.model,
           fallbackModels: prov.fallbackModels || [],
+          context: { hasAttachedTab: Boolean(activeTab) },
           onFallback: ({ fromModel, toModel }) => {
             if (myConvId !== conversationId) return;
             pendingAssistant.model = toModel;
@@ -1087,6 +1195,7 @@ async function handleSend() {
   } finally {
     setRunning(isAnyRunning());
   }
+  })();
 }
 
 providerSelect.addEventListener('change', async () => {
@@ -1157,6 +1266,12 @@ toolApprovalDeny.addEventListener('click', () => resolvePendingApproval(false));
 toolApprovalApprove.addEventListener('click', () => resolvePendingApproval(true));
 
 sendBtn.addEventListener('click', handleSend);
+agentModeToggle.addEventListener('change', () => {
+  if (agentModeToggle.checked) toolsToggle.checked = true;
+});
+toolsToggle.addEventListener('change', () => {
+  if (!toolsToggle.checked) agentModeToggle.checked = false;
+});
 stopBtn.addEventListener('click', () => {
   stopActiveRequests();
   setRunning(false);
@@ -1247,6 +1362,7 @@ chrome?.storage?.onChanged?.addListener?.((changes, area) => {
 syncThemeFromStorage();
 refreshDockAppsCache();
 renderSharedTabs();
+refreshTabPermissionStates();
 refreshProviders();
 loadAiThreads().then((t) => { threads = t; renderThreadsList(); }).catch(() => {});
 

@@ -155,8 +155,36 @@ export function extractDomPerceptionInPage({ maxElements = 80, maxText = 6000, m
     return formIndex.get(formEl);
   };
 
-  const selector = 'a[href], button, input, textarea, select, [role="button"], [role="link"]';
-  const nodes = [...document.querySelectorAll(selector)];
+  const isYouTube = /(^|\.)youtube\.com$/i.test(location.hostname || '');
+  const primaryYtLinks = isYouTube ? [...document.querySelectorAll('a#video-title[href], a#video-title-link[href]')] : [];
+  const genericNodes = [...document.querySelectorAll('a[href], button, input, textarea, select, [role="button"], [role="link"]')];
+  const seenNodes = new Set();
+  const seenVideoHrefs = new Set();
+  const nodes = [];
+  for (const el of primaryYtLinks) {
+    if (seenNodes.has(el)) continue;
+    seenNodes.add(el);
+    nodes.push(el);
+    const raw = el.getAttribute('href') || '';
+    if (raw) {
+      try { seenVideoHrefs.add(new URL(raw, location.href).href); } catch { /* ignore */ }
+    }
+  }
+  for (const el of genericNodes) {
+    if (seenNodes.has(el)) continue;
+    // Skip duplicate empty YouTube thumbnail links when the titled video link is already prioritized
+    if (isYouTube && el.tagName === 'A' && el.id === 'thumbnail') {
+      const raw = el.getAttribute('href') || '';
+      if (raw) {
+        try {
+          if (seenVideoHrefs.has(new URL(raw, location.href).href)) continue;
+        } catch { /* ignore */ }
+      }
+      if (!cleanStr(el.getAttribute('aria-label') || el.textContent || '', 40)) continue;
+    }
+    seenNodes.add(el);
+    nodes.push(el);
+  }
   const fpParts = [];
 
   for (const el of nodes) {

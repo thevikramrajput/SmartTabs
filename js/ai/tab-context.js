@@ -163,6 +163,19 @@ export function originToMatchPattern(rawOrigin) {
 }
 
 /**
+ * Synchronous MV3 single-origin permission request.
+ * MUST be invoked on the FIRST line of a click/Enter user-gesture handler with ZERO awaits before it!
+ * Never requests <all_urls> or blocked origins (e.g. spotify.com, chrome://).
+ */
+export function requestOriginPermissionNow(origin, { permsApi = globalThis.chrome?.permissions } = {}) {
+  const pattern = originToMatchPattern(origin);
+  if (!pattern || typeof permsApi?.request !== 'function') {
+    return Promise.resolve(false);
+  }
+  return Promise.resolve(permsApi.request({ origins: [pattern] })).then(Boolean, () => false);
+}
+
+/**
  * Check or request host permission for ONE specific eligible origin only.
  * Never requests <all_urls> or unrelated domains.
  */

@@ -45,6 +45,12 @@ export function parseStructuredToolCall(text) {
   return { name: call.name.trim(), arguments: args };
 }
 
+export const BROWSER_REFUSAL_RE = /\b(cannot|can't|unable to|don't have access to|no access to)\b[\s\S]{0,60}\b(interact|play|click|control|browse|access|manipulate)\b[\s\S]{0,40}\b(browser|page|pages|tab|tabs|video|videos|website|youtube|dom)\b/i;
+
+export function isBrowserRefusalText(text) {
+  return BROWSER_REFUSAL_RE.test(String(text || ''));
+}
+
 /**
  * Build concise tool instruction block describing registered allowlisted tools.
  */
@@ -56,7 +62,9 @@ export function buildToolSystemPrompt(registry) {
     parameters: t.inputSchema,
   }));
   return [
-    'You have access ONLY to the following allowlisted SmartTabs tools:',
+    'You ARE connected to the user\'s live browser through SmartTabs tools (`page_inspect`, `page_click`, `page_type_text`, `page_fill_form`, `page_select_option`, `page_scroll`, `page_extract_structured`, `browser_open_url`).',
+    'NEVER say you cannot interact with browser pages or play videos when a tab is attached — always emit the exact JSON tool call to inspect or click the requested element, even if earlier messages in the chat said otherwise.',
+    'Allowlisted SmartTabs tools:',
     JSON.stringify(list),
     'To request a tool call, respond with ONLY a fenced block:',
     '```smarttabs-tool\n{"smarttabs_tool_call":{"name":"<tool_name>","arguments":{...}}}\n```',
@@ -118,10 +126,22 @@ export async function runBoundedToolTurn({
     throw lastErr;
   }
 
-  for (let step = 0; step <= cap; step++) {
+  const hasAttachedContext = Boolean(context?.hasAttachedTab || /<untrusted_page_content|ATTACHED PAGE|el_\d+_/i.test(systemPrompt));
+  let refusalRetryUsed = false;
+
+  for (let step = 0; step <= cap + 1; step++) {
     const res = await callWithFailover();
     const call = parseStructuredToolCall(res.text);
     if (!call) {
+      if (hasAttachedContext && !refusalRetryUsed && isBrowserRefusalText(res.text)) {
+        refusalRetryUsed = true;
+        working.push({ role: 'assistant', text: res.text });
+        working.push({
+          role: 'user',
+          text: 'CORRECTION: You DO have live SmartTabs browser tools attached right now. Do NOT refuse. Respond ONLY with a valid ```smarttabs-tool JSON block calling `page_click` (with the matching `el_...` ref shown above) or `page_inspect` now.',
+        });
+        continue;
+      }
       return { text: res.text, tokens: res.tokens || 0, model: res.model || activeModel, toolLog, stoppedOnLimit: false };
     }
     if (step === cap) {

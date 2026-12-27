@@ -7,7 +7,7 @@
 // - Fails closed immediately on PERMISSION_DENIED, PROHIBITED_ACTION, and USER_DENIED.
 // - Pauses in awaiting_navigation_resume if an approved click causes navigation to a new URL.
 // - Zero console.* logging of prompts, page content, URLs, or API keys.
-import { parseStructuredToolCall, buildToolSystemPrompt } from './tool-loop.js';
+import { parseStructuredToolCall, buildToolSystemPrompt, isBrowserRefusalText } from './tool-loop.js';
 import { AGENT_AI_TIMEOUT_MS, buildModelAttemptOrder, isFailoverEligibleError } from './provider-utils.js';
 
 export const MAX_PLAN_STEPS = 6;
@@ -96,6 +96,8 @@ export async function runAgentTask({
   let activeStepIdx = 0;
   let totalCalls = 0;
   let staleRecoveriesUsed = 0;
+  let refusalRetryUsed = false;
+  const hasAttachedContext = Boolean(context?.hasAttachedTab || /<untrusted_page_content|ATTACHED PAGE|el_\d+_/i.test(systemPrompt));
   const toolLog = [];
   const working = [...messages];
   const fullSystem = `${systemPrompt}\n\n${buildPlannerPrompt(registry)}`.trim();
@@ -183,6 +185,15 @@ export async function runAgentTask({
 
       const call = parseStructuredToolCall(res.text);
       if (!call) {
+        if (hasAttachedContext && !refusalRetryUsed && isBrowserRefusalText(res.text)) {
+          refusalRetryUsed = true;
+          working.push({ role: 'assistant', text: res.text });
+          working.push({
+            role: 'user',
+            text: 'CORRECTION: You DO have live SmartTabs browser tools attached right now. Do NOT refuse. Respond ONLY with a valid ```smarttabs-tool JSON block calling `page_click` (with the matching `el_...` ref shown above) or `page_inspect` now.',
+          });
+          continue;
+        }
         if (plan[activeStepIdx] && plan[activeStepIdx].status === 'running') {
           markStep(activeStepIdx, 'done');
         }
