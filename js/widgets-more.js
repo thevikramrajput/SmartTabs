@@ -5,7 +5,7 @@ import { openNotes, listNotes, addNoteFromCapture, titleOf, snippetOf, when, NOT
 import { fetchForecast, searchCities, currentPosition, iconSvg, iconColor, skyOf, describe, kindOf } from './weather.js';
 import { fmtTime as fmtClock } from './timefmt.js';
 import { safeHttpUrl, localDayKey, pomoAdvance, pomoEnsureDay, pomoNextTickMs, pomoPhaseLen, filterNotes } from './productivity.js';
-import { isValidGhUsername, safeGhDate, parseGitHubRepos, parseGitHubProfile } from './dev-helpers.js';
+import { isValidGhUsername, safeGhDate, parseGitHubRepos, parseGitHubProfile, parseGitHubContributionsHtml } from './dev-helpers.js';
 
 // Notes widgets redraw when notes change (here or in another tab).
 const notesWidgets = new Set();
@@ -154,30 +154,41 @@ async function fetchWithTimeout(url, opts = {}, ms = 10000) {
   }
 }
 
+async function clearGhCache(user) {
+  const lower = String(user || '').toLowerCase();
+  if (!lower) return;
+  try { await store.remove([ghKey(lower), 'ghcache:meta:' + lower]); } catch { /* ignore */ }
+}
+
 async function loadContrib(user, force = false) {
   const safeUser = isValidGhUsername(user);
   if (!safeUser) throw new Error('Invalid GitHub username.');
   const key = ghKey(safeUser);
   // One-time cleanup of legacy raw localStorage entry
   try { localStorage.removeItem('gh:' + safeUser.toLowerCase()); } catch { /* ignore */ }
-  if (!force) {
+  if (force) {
+    await clearGhCache(safeUser);
+  } else {
     try {
       const hit = (await store.get(key))[key];
-      if (hit && Date.now() - hit.at < GH_TTL && Array.isArray(hit.days)) return hit;
+      if (hit && Date.now() - hit.at < GH_TTL && Array.isArray(hit.days) && hit.days.length) return hit;
     } catch { /* no cache */ }
   }
-  const r = await fetchWithTimeout(`https://github.com/users/${encodeURIComponent(safeUser)}/contributions`);
-  if (r.status === 404) throw new Error('No GitHub user with that name.');
+  let r;
+  try {
+    r = await fetchWithTimeout(
+      `https://github.com/users/${encodeURIComponent(safeUser)}/contributions`,
+      { headers: { Accept: 'text/html,application/xhtml+xml' } }
+    );
+  } catch {
+    throw new Error('Could not reach GitHub. Check your network connection.');
+  }
+  if (r.status === 404) throw new Error(`No GitHub user "${safeUser}" found (404).`);
   if (r.status === 429) throw new Error('GitHub rate limit reached. Try again later.');
-  if (!r.ok) throw new Error('Couldn’t reach GitHub.');
-  const doc = new DOMParser().parseFromString(await r.text(), 'text/html');
-  const days = [...doc.querySelectorAll('[data-date][data-level]')]
-    .map((td) => ({ date: safeGhDate(td.getAttribute('data-date')), level: Math.min(4, Math.max(0, +td.getAttribute('data-level') || 0)) }))
-    .filter((x) => x.date)
-    .sort((a, b) => (a.date < b.date ? -1 : 1));
-  if (!days.length) throw new Error('Couldn’t read that contribution graph.');
-  const total = +((doc.querySelector('h2')?.textContent || '').replace(/[^\d]/g, '')) || 0;
-  const data = { at: Date.now(), user: safeUser, days, total };
+  if (!r.ok) throw new Error(`Couldn’t reach GitHub (HTTP ${r.status}).`);
+  const parsed = parseGitHubContributionsHtml(await r.text());
+  if (!parsed.days.length) throw new Error('Couldn’t read that contribution graph.');
+  const data = { at: Date.now(), user: safeUser, days: parsed.days, total: parsed.total };
   try { await store.set({ [key]: data }); } catch { /* full */ }
   return data;
 }
@@ -193,10 +204,15 @@ async function loadGitHubMeta(user, force = false) {
     } catch { /* ignore */ }
   }
   const headers = { Accept: 'application/vnd.github+json' };
-  const [prRes, rpRes] = await Promise.all([
-    fetchWithTimeout(`https://api.github.com/users/${encodeURIComponent(safeUser)}`, { headers }),
-    fetchWithTimeout(`https://api.github.com/users/${encodeURIComponent(safeUser)}/repos?sort=updated&per_page=8`, { headers }),
-  ]);
+  let prRes, rpRes;
+  try {
+    [prRes, rpRes] = await Promise.all([
+      fetchWithTimeout(`https://api.github.com/users/${encodeURIComponent(safeUser)}`, { headers }),
+      fetchWithTimeout(`https://api.github.com/users/${encodeURIComponent(safeUser)}/repos?sort=updated&per_page=8`, { headers }),
+    ]);
+  } catch {
+    return { profile: null, repos: [], rateLimited: false, error: 'network', at: Date.now() };
+  }
   const rateLimited = prRes.status === 429 || rpRes.status === 429 || prRes.status === 403 || rpRes.status === 403;
   if (rateLimited) return { profile: null, repos: [], rateLimited: true, at: Date.now() };
   const profile = prRes.ok ? parseGitHubProfile(await prRes.json().catch(() => null)) : null;
@@ -1091,7 +1107,9 @@ export const extraWidgets = {
         if (view === 'contrib') { reposEl.hidden = true; return; }
         if (meta.rateLimited) {
           noteEl.hidden = false;
-          noteEl.textContent = 'GitHub API rate limit reached. Try again later.';
+          noteEl.textContent = view === 'both'
+            ? 'Repos paused (GitHub API rate limit). Showing contributions graph.'
+            : 'GitHub API rate limit reached. Try again later.';
           reposEl.hidden = true;
           return;
         }
@@ -1202,6 +1220,9 @@ export const extraWidgets = {
             go.disabled = false; go.textContent = 'Show';
             hint.textContent = e.message; hint.classList.add('err');
             return;
+          }
+          if (d.user && d.user.toLowerCase() !== name.toLowerCase()) {
+            await clearGhCache(d.user);
           }
           d.user = name;
           done();

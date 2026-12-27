@@ -47,6 +47,7 @@ import { computeKeepWatchingLayout } from './keep-watching-layout.js';
 import {
   normalizeBackendUrl, getSpotifyConnectionInfo,
   setSpotifyBackendUrl, connectSpotify, disconnectSpotify,
+  requestBackendOriginPermission,
   SPOTIFY_DASHBOARD_URL, SPOTIFY_STATUS_LABELS, getSpotifyRedirectUri,
   getSpotifyAppConfig, saveSpotifyAppConfig, testSpotifyAppConfig, deleteSpotifyAppConfig,
 } from './spotify-api.js';
@@ -1838,6 +1839,7 @@ async function renderSpotifySettings(el) {
       <div class="sps-row">
         <input type="url" class="s-input sps-url" maxlength="160" placeholder="https://your-smarttabs-auth.vercel.app" aria-label="SmartTabs Spotify backend URL" autocomplete="off" spellcheck="false">
         <button type="button" class="btn sm ghost sps-save">Save</button>
+        <span class="sps-saved-badge" hidden>Saved</span>
       </div>
 
       <nav class="byosa-steps" aria-label="Spotify setup steps">
@@ -1928,6 +1930,7 @@ async function renderSpotifySettings(el) {
   const acct = el.querySelector('.sps-acct');
   const urlIn = el.querySelector('.sps-url');
   const saveBtn = el.querySelector('.sps-save');
+  const savedBadge = el.querySelector('.sps-saved-badge');
   const uriIn = el.querySelector('.byosa-uri');
   const uriNote = el.querySelector('.byosa-uri-note');
   const copyUriBtn = el.querySelector('.byosa-copy-uri');
@@ -1954,25 +1957,55 @@ async function renderSpotifySettings(el) {
     el.querySelectorAll('.byosa-step').forEach((b) => { b.classList.toggle('is-active', Number(b.dataset.step) === step); b.setAttribute('aria-current', Number(b.dataset.step) === step ? 'step' : 'false'); });
   };
 
+  let storedBackendUrl = '';
+  const updateSavedBadge = () => {
+    let inputNorm = '';
+    try { inputNorm = urlIn.value.trim() ? normalizeBackendUrl(urlIn.value) : ''; } catch { inputNorm = ''; }
+    savedBadge.hidden = !(storedBackendUrl && inputNorm && inputNorm === storedBackendUrl);
+  };
+
   const syncUri = (backendUrl) => {
     let uri = '';
     try { uri = getSpotifyRedirectUri(backendUrl || ''); } catch { uri = ''; }
     uriIn.value = uri || '';
-    uriIn.placeholder = uri ? '' : 'Save your HTTPS backend URL above to reveal your exact Redirect URI';
+    uriIn.placeholder = uri ? '' : 'Enter your HTTPS backend URL above to reveal your exact Redirect URI';
     copyUriBtn.disabled = !uri;
     uriNote.textContent = uri
       ? 'Must match character-for-character in your Spotify Developer Dashboard settings.'
-      : 'No callback URL is shown until your SmartTabs HTTPS backend URL is saved.';
+      : 'No callback URL is shown until a valid SmartTabs HTTPS backend URL is entered.';
+  };
+
+  const ensureBackendUrlSaved = async (permPromise = null) => {
+    const raw = urlIn.value.trim();
+    if (!raw) throw new Error('Enter your SmartTabs HTTPS backend URL above first.');
+    const normalized = normalizeBackendUrl(raw);
+    if (permPromise) {
+      const granted = await permPromise;
+      if (!granted) {
+        throw new Error(`Host permission denied for ${normalized}. Allow access to communicate with your Spotify backend.`);
+      }
+    }
+    if (normalized !== storedBackendUrl) {
+      await setSpotifyBackendUrl(normalized);
+      storedBackendUrl = normalized;
+    }
+    urlIn.value = normalized;
+    syncUri(normalized);
+    updateSavedBadge();
+    return normalized;
   };
 
   const sync = async ({ fetchMeta = false } = {}) => {
     const info = await getSpotifyConnectionInfo();
-    if (document.activeElement !== urlIn) urlIn.value = info.backendUrl || '';
-    syncUri(info.backendUrl || '');
+    storedBackendUrl = info.backendUrl || '';
+    if (document.activeElement !== urlIn) urlIn.value = storedBackendUrl;
+    const effectiveUrl = urlIn.value.trim() || storedBackendUrl;
+    syncUri(effectiveUrl);
+    updateSavedBadge();
 
-    if (fetchMeta && info.backendUrl) {
+    if (fetchMeta && storedBackendUrl) {
       try {
-        appMeta = await getSpotifyAppConfig();
+        appMeta = await getSpotifyAppConfig({ backendUrl: storedBackendUrl });
         if (appMeta?.validation_status === 'invalid') lastTestState = 'invalid';
         else if (appMeta?.validation_status === 'valid') lastTestState = 'valid';
       } catch (e) {
@@ -1982,7 +2015,7 @@ async function renderSpotifySettings(el) {
     }
 
     let derivedState = info.state;
-    if (!info.backendUrl) derivedState = 'not_configured';
+    if (!storedBackendUrl && !urlIn.value.trim()) derivedState = 'not_configured';
     else if (lastTestState === 'backend_unavailable') derivedState = 'backend_unavailable';
     else if (lastTestState === 'invalid') derivedState = 'credentials_invalid';
     else if (info.state !== 'connected' && info.state !== 'reconnect_required' && info.state !== 'identity_key_lost') {
@@ -2000,19 +2033,35 @@ async function renderSpotifySettings(el) {
     savedCidEl.textContent = appMeta?.configured
       ? `Saved app: ${appMeta.client_id_masked} (${appMeta.validation_status})`
       : 'No Spotify app saved on the backend yet.';
-    testCredsBtn.disabled = !info.backendUrl || !appMeta?.configured;
+    const hasUrl = Boolean(storedBackendUrl || urlIn.value.trim());
+    testCredsBtn.disabled = !hasUrl || !appMeta?.configured;
     delCredsBtn.hidden = !appMeta?.configured;
-    saveCredsBtn.disabled = !info.backendUrl;
+    saveCredsBtn.disabled = !hasUrl;
 
     const connected = info.state === 'connected';
     connBtn.textContent = connected ? 'Reconnect' : (info.state === 'reconnect_required' ? 'Reconnect Spotify' : 'Connect Spotify');
-    connBtn.disabled = !info.backendUrl || info.state === 'identity_key_lost' || !appMeta?.configured || lastTestState === 'invalid';
+    connBtn.disabled = !hasUrl || info.state === 'identity_key_lost' || !appMeta?.configured || lastTestState === 'invalid';
     discBtn.hidden = !connected && info.state !== 'reconnect_required';
     if (info.error && !msg.textContent) showMsg(info.error, true);
   };
 
+  urlIn.addEventListener('input', () => {
+    syncUri(urlIn.value);
+    updateSavedBadge();
+    const hasUrl = Boolean(urlIn.value.trim());
+    saveCredsBtn.disabled = !hasUrl;
+    testCredsBtn.disabled = !hasUrl || !appMeta?.configured;
+  });
+
   el.querySelectorAll('.byosa-step').forEach((b) => b.addEventListener('click', () => setStep(b.dataset.step)));
-  el.querySelectorAll('.byosa-next').forEach((b) => b.addEventListener('click', () => setStep(b.dataset.goto)));
+  el.querySelectorAll('.byosa-next').forEach((b) => b.addEventListener('click', async () => {
+    const goto = Number(b.dataset.goto);
+    if (goto === 4 && urlIn.value.trim()) {
+      const permP = requestBackendOriginPermission(urlIn.value);
+      try { await ensureBackendUrlSaved(permP); } catch { /* surface cleanly on Step 4 */ }
+    }
+    setStep(goto);
+  }));
 
   copyUriBtn.addEventListener('click', async () => {
     if (!uriIn.value) return;
@@ -2032,21 +2081,37 @@ async function renderSpotifySettings(el) {
     toggleSecretBtn.setAttribute('aria-pressed', String(showSecret));
   });
 
-  saveBtn.addEventListener('click', async () => {
-    showMsg('');
-    lastTestState = '';
-    try {
-      await setSpotifyBackendUrl(urlIn.value);
-      showMsg(urlIn.value.trim() ? 'Backend URL saved. Continue the setup wizard below.' : 'Backend URL cleared.');
-      await sync({ fetchMeta: Boolean(urlIn.value.trim()) });
-      settingsUI.refresh();
-    } catch (e) {
-      showMsg(e?.message || 'Invalid backend URL.', true);
-    }
+  saveBtn.addEventListener('click', () => {
+    // Synchronous MV3 optional single-origin host permission request BEFORE any await!
+    const raw = urlIn.value.trim();
+    const permP = raw ? requestBackendOriginPermission(raw) : null;
+    return (async () => {
+      showMsg('');
+      lastTestState = '';
+      try {
+        if (!raw) {
+          await setSpotifyBackendUrl('');
+          storedBackendUrl = '';
+          updateSavedBadge();
+          syncUri('');
+          showMsg('Backend URL cleared.');
+          await sync({ fetchMeta: false });
+          settingsUI.refresh();
+          return;
+        }
+        await ensureBackendUrlSaved(permP);
+        showMsg('Backend URL saved. Continue the setup wizard below.');
+        await sync({ fetchMeta: true });
+        settingsUI.refresh();
+      } catch (e) {
+        showMsg(e?.message || 'Invalid backend URL.', true);
+      }
+    })();
   });
 
-  saveCredsBtn.addEventListener('click', async () => {
-    showMsg('');
+  saveCredsBtn.addEventListener('click', () => {
+    // Synchronous MV3 optional host permission request BEFORE any await!
+    const permP = urlIn.value.trim() ? requestBackendOriginPermission(urlIn.value) : null;
     const cid = cidIn.value.trim();
     const sec = secretIn.value.trim();
     // Always wipe Client Secret from the DOM immediately after capturing for HTTPS submission
@@ -2055,33 +2120,41 @@ async function renderSpotifySettings(el) {
     secretIn.type = 'password';
     toggleSecretBtn.textContent = 'Show';
     toggleSecretBtn.setAttribute('aria-pressed', 'false');
-    try {
-      appMeta = await saveSpotifyAppConfig({ clientId: cid, clientSecret: sec });
-      cidIn.value = '';
-      lastTestState = '';
-      showMsg('Credentials encrypted and saved on the backend. Run Test Configuration next.');
-      await sync();
-      settingsUI.refresh();
-    } catch (e) {
-      showMsg(e?.message || 'Could not save Spotify credentials.', true);
-    }
+    return (async () => {
+      showMsg('');
+      try {
+        const backendUrl = await ensureBackendUrlSaved(permP);
+        appMeta = await saveSpotifyAppConfig({ clientId: cid, clientSecret: sec }, { backendUrl });
+        cidIn.value = '';
+        lastTestState = '';
+        showMsg('Credentials encrypted and saved on the backend. Run Test Configuration next.');
+        await sync();
+        settingsUI.refresh();
+      } catch (e) {
+        showMsg(e?.message || 'Could not save Spotify credentials.', true);
+      }
+    })();
   });
 
-  testCredsBtn.addEventListener('click', async () => {
-    showMsg('');
-    testCredsBtn.disabled = true;
-    try {
-      const res = await testSpotifyAppConfig();
-      lastTestState = res.valid ? 'valid' : 'invalid';
-      if (appMeta) appMeta.validation_status = res.validation_status;
-      showMsg(res.message, !res.valid);
-      await sync();
-      settingsUI.refresh();
-    } catch (e) {
-      showMsg(e?.message || 'Could not validate Spotify credentials.', true);
-    } finally {
-      testCredsBtn.disabled = !appMeta?.configured;
-    }
+  testCredsBtn.addEventListener('click', () => {
+    const permP = urlIn.value.trim() ? requestBackendOriginPermission(urlIn.value) : null;
+    return (async () => {
+      showMsg('');
+      testCredsBtn.disabled = true;
+      try {
+        const backendUrl = await ensureBackendUrlSaved(permP);
+        const res = await testSpotifyAppConfig({ backendUrl });
+        lastTestState = res.valid ? 'valid' : 'invalid';
+        if (appMeta) appMeta.validation_status = res.validation_status;
+        showMsg(res.message, !res.valid);
+        await sync();
+        settingsUI.refresh();
+      } catch (e) {
+        showMsg(e?.message || 'Could not validate Spotify credentials.', true);
+      } finally {
+        testCredsBtn.disabled = !appMeta?.configured;
+      }
+    })();
   });
 
   delCredsBtn.addEventListener('click', async () => {
@@ -2099,21 +2172,24 @@ async function renderSpotifySettings(el) {
     }
   });
 
-  connBtn.addEventListener('click', async () => {
-    showMsg('');
-    connBtn.disabled = true;
-    pill.textContent = SPOTIFY_STATUS_LABELS.oauth_pending;
-    pill.dataset.state = 'oauth_pending';
-    try {
-      const normalized = urlIn.value.trim() ? normalizeBackendUrl(urlIn.value) : '';
-      await connectSpotify(normalized);
-      showMsg('Spotify connected. Add the Spotify widget via + → Widgets.');
-    } catch (e) {
-      showMsg(e?.message || 'Spotify authorization failed.', true);
-    } finally {
-      await sync();
-      settingsUI.refresh();
-    }
+  connBtn.addEventListener('click', () => {
+    const permP = urlIn.value.trim() ? requestBackendOriginPermission(urlIn.value) : null;
+    return (async () => {
+      showMsg('');
+      connBtn.disabled = true;
+      pill.textContent = SPOTIFY_STATUS_LABELS.oauth_pending;
+      pill.dataset.state = 'oauth_pending';
+      try {
+        const normalized = await ensureBackendUrlSaved(permP);
+        await connectSpotify(normalized);
+        showMsg('Spotify connected. Add the Spotify widget via + → Widgets.');
+      } catch (e) {
+        showMsg(e?.message || 'Spotify authorization failed.', true);
+      } finally {
+        await sync();
+        settingsUI.refresh();
+      }
+    })();
   });
 
   discBtn.addEventListener('click', async () => {

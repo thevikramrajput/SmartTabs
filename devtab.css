@@ -451,11 +451,14 @@ dialog.settings .sp-search:focus {
   flex-direction: column;
   gap: 2px;
 }
-.sp-nav-item {
+dialog.settings .sp-nav-item {
   display: flex;
   align-items: center;
-  gap: 9px;
+  gap: 10px;
+  flex-wrap: nowrap;
+  white-space: nowrap;
   width: 100%;
+  min-height: 36px;
   padding: 8px 10px;
   border: 0;
   border-radius: var(--radius-sm);
@@ -502,7 +505,10 @@ dialog.settings .sp-search:focus {
   flex: none;
 }
 dialog.settings:not(.show-adv) .sp-nav-item.adv {
-  display: none;
+  display: none !important;
+}
+dialog.settings.show-adv .sp-nav-item.adv {
+  display: flex !important;
 }
 .sp-pane {
   flex: 1;
@@ -2104,8 +2110,22 @@ body.resizing-widget a {
 .sps-pill[data-state="reconnect_required"],
 .sps-pill[data-state="identity_key_lost"] { background: rgba(239, 68, 68, 0.16); border-color: rgba(239, 68, 68, 0.4); color: #f87171; }
 .sps-acct { font-size: 12px; color: var(--text-secondary); }
-.sps-row { display: flex; gap: 6px; width: 100%; }
+.sps-row { display: flex; align-items: center; gap: 6px; width: 100%; }
 .sps-row .s-input { flex: 1; min-width: 0; }
+.sps-saved-badge {
+  display: inline-flex;
+  align-items: center;
+  padding: 2px 7px;
+  border-radius: 999px;
+  font-size: 11px;
+  font-weight: 600;
+  color: #22c55e;
+  background: rgba(34, 197, 94, 0.14);
+  border: 1px solid rgba(34, 197, 94, 0.4);
+  white-space: nowrap;
+  flex: none;
+}
+.sps-saved-badge[hidden] { display: none; }
 .sps-acts { display: flex; gap: 6px; flex-wrap: wrap; }
 .sps-msg { margin: 0; font-size: 11.5px; color: var(--text-secondary); }
 .sps-msg.is-err { color: #f87171; }

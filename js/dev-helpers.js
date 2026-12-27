@@ -10,8 +10,64 @@ const GH_USER_RE = /^[a-z\d](?:[a-z\d-]{0,38})$/i;
 const GH_DATE_RE = /^\d{4}-\d{2}-\d{2}$/;
 
 export function isValidGhUsername(raw) {
-  const name = String(raw || '').trim().replace(/^@/, '').replace(/^https?:\/\/github\.com\//i, '').split(/[/?#]/)[0];
+  const name = String(raw || '')
+    .trim()
+    .replace(/^(?:https?:\/\/)?(?:www\.)?github\.com\//i, '')
+    .replace(/^@+/, '')
+    .split(/[/?#]/)[0]
+    .trim();
   return GH_USER_RE.test(name) ? name : '';
+}
+
+function parseTooltipCount(txt) {
+  const s = String(txt || '').replace(/,/g, '').trim();
+  if (!s || /\bno\s+contributions?\b/i.test(s)) return 0;
+  const m = s.match(/(\d+)\s+contributions?/i);
+  return m ? Math.max(0, Number(m[1]) || 0) : 0;
+}
+
+/**
+ * Parse GitHub's contributions HTML (modern `td.ContributionCalendar-day[data-date][data-level]`
+ * + `<tool-tip for="<id>">` markup as well as legacy SVG `<rect data-date data-level data-count>`).
+ * Pure string parsing so it works identically in Chrome MV3 and Node unit tests.
+ */
+export function parseGitHubContributionsHtml(html) {
+  const src = String(html || '');
+  if (!src) return { days: [], total: 0 };
+
+  // Build id -> contribution count map from modern <tool-tip for="..."> elements
+  const tipCounts = new Map();
+  const tipRe = /<tool-tip\b[^>]*\bfor\s*=\s*["']([^"']+)["'][^>]*>([\s\S]*?)<\/tool-tip>/gi;
+  let tm;
+  while ((tm = tipRe.exec(src))) {
+    tipCounts.set(tm[1], parseTooltipCount(tm[2]));
+  }
+
+  const byDate = new Map();
+  const elRe = /<(?:td|rect)\b([^>]*\bdata-date\s*=\s*["'][^"']+["'][^>]*)>/gi;
+  let m;
+  while ((m = elRe.exec(src))) {
+    const attrs = m[1];
+    const dm = attrs.match(/\bdata-date\s*=\s*["']([^"']+)["']/i);
+    const lm = attrs.match(/\bdata-level\s*=\s*["']([^"']+)["']/i);
+    if (!dm || !lm) continue;
+    const date = safeGhDate(dm[1]);
+    if (!date) continue;
+    const level = Math.min(4, Math.max(0, Number(lm[1]) || 0));
+    const idm = attrs.match(/\bid\s*=\s*["']([^"']+)["']/i);
+    const cm = attrs.match(/\bdata-count\s*=\s*["']([^"']+)["']/i);
+    let count = 0;
+    if (idm && tipCounts.has(idm[1])) count = tipCounts.get(idm[1]);
+    else if (cm) count = Math.max(0, Number(cm[1]) || 0);
+    byDate.set(date, { date, level, count });
+  }
+
+  const days = [...byDate.values()].sort((a, b) => (a.date < b.date ? -1 : 1));
+  const h2m = src.match(/<h2[^>]*>([\s\S]*?)<\/h2>/i);
+  const h2Text = h2m ? h2m[1].replace(/<[^>]+>/g, ' ').replace(/[^\d]/g, '') : '';
+  const summed = days.reduce((acc, d) => acc + (d.count || 0), 0);
+  const total = Number(h2Text) || summed;
+  return { days, total };
 }
 
 export function safeGhDate(raw) {

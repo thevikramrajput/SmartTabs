@@ -74,17 +74,31 @@ export function setOriginFromTrigger(panelEl, triggerEl) {
  */
 export function positionSlidingPill(pillEl, targetEl, containerEl) {
   if (!pillEl || !targetEl || !containerEl) return;
-  const cr = containerEl.getBoundingClientRect();
-  const tr = targetEl.getBoundingClientRect();
-  if (!tr.width || !tr.height) {
+  let x = 0;
+  let y = 0;
+  let w = 0;
+  let h = 0;
+  // Prefer layout offsets when target shares container as offsetParent so scroll & modal scale never drift.
+  if (targetEl.offsetParent === containerEl) {
+    x = targetEl.offsetLeft;
+    y = targetEl.offsetTop;
+    w = targetEl.offsetWidth;
+    h = targetEl.offsetHeight;
+  } else {
+    const cr = containerEl.getBoundingClientRect();
+    const tr = targetEl.getBoundingClientRect();
+    x = tr.left - cr.left + (containerEl.scrollLeft || 0);
+    y = tr.top - cr.top + (containerEl.scrollTop || 0);
+    w = tr.width;
+    h = tr.height;
+  }
+  if (!w || !h) {
     pillEl.style.opacity = '0';
     return;
   }
-  const x = tr.left - cr.left + (containerEl.scrollLeft || 0);
-  const y = tr.top - cr.top + (containerEl.scrollTop || 0);
   pillEl.style.opacity = '1';
-  pillEl.style.width = `${Math.round(tr.width)}px`;
-  pillEl.style.height = `${Math.round(tr.height)}px`;
+  pillEl.style.width = `${Math.round(w)}px`;
+  pillEl.style.height = `${Math.round(h)}px`;
   pillEl.style.transform = `translate3d(${Math.round(x)}px, ${Math.round(y)}px, 0)`;
 }
 

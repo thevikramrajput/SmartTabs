@@ -102,6 +102,25 @@ export function normalizeBackendUrl(raw) {
   return u.origin;
 }
 
+/**
+ * Synchronously request optional single-origin host permission for a custom/staging backend URL.
+ * Must be invoked directly inside a user click handler before any `await` (Chrome MV3 gesture rule).
+ */
+export function requestBackendOriginPermission(rawUrl, deps = {}) {
+  let origin = '';
+  try { origin = normalizeBackendUrl(rawUrl || ''); } catch { return Promise.resolve(false); }
+  if (!origin) return Promise.resolve(false);
+  const permsApi = deps.permissions || globalThis.chrome?.permissions;
+  if (!permsApi?.request) return Promise.resolve(true);
+  try {
+    return Promise.resolve(permsApi.request({ origins: [`${origin}/*`] }))
+      .then((ok) => Boolean(ok))
+      .catch(() => false);
+  } catch {
+    return Promise.resolve(false);
+  }
+}
+
 /* ---------------- Error model ---------------- */
 
 export class SpotifyError extends Error {
@@ -145,12 +164,18 @@ export function mapBackendError(status, errObj, retryAfterHeader = null) {
       return new SpotifyError('invalid_request', msg || 'Invalid request parameters.', { status: 400 });
     case 'UPSTREAM_UNAVAILABLE':
     case 'INTERNAL_ERROR':
-      return new SpotifyError('upstream_error', msg || 'Spotify service is temporarily unavailable.', { status: status || 502 });
+      return new SpotifyError('upstream_error', `Backend error (${status || 500}): ${msg || 'Spotify service is temporarily unavailable. Check backend logs or confirm migration 015_spotify_byosa.sql is applied.'}`, { status: status || 502 });
     default:
-      if (status === 401) return new SpotifyError('reconnect_required', 'Please reconnect Spotify.', { status });
-      if (status === 429) return new SpotifyError('rate_limited', 'Rate limit reached.', { status, retryAfterMs: retryAfterMs || 10_000 });
-      if (status === 403) return new SpotifyError('forbidden', 'Access forbidden.', { status });
-      return new SpotifyError('upstream_error', msg || 'Could not reach SmartTabs Spotify service.', { status });
+      if (status === 401) return new SpotifyError('reconnect_required', msg ? `HTTP 401: ${msg}` : 'HTTP 401: Unauthorized — please reconnect Spotify or check your installation identity.', { status });
+      if (status === 429) return new SpotifyError('rate_limited', msg ? `HTTP 429: ${msg}` : 'HTTP 429: Rate limit reached.', { status, retryAfterMs: retryAfterMs || 10_000 });
+      if (status === 403) return new SpotifyError('forbidden', msg ? `HTTP 403: ${msg}` : 'HTTP 403: Access forbidden by backend policy or CORS origin.', { status });
+      if (status >= 500) {
+        return new SpotifyError('upstream_error', `HTTP ${status}: ${msg || 'Backend server error. If this is a staging backend, confirm migration 015_spotify_byosa.sql and server environment variables are configured.'}`, { status });
+      }
+      if (status === 404) {
+        return new SpotifyError('not_found', `HTTP 404: ${msg || 'Backend endpoint not found. Check your SmartTabs Service URL.'}`, { status });
+      }
+      return new SpotifyError('upstream_error', msg ? `${status ? `HTTP ${status}: ` : ''}${msg}` : `Could not reach SmartTabs Spotify service${status ? ` (HTTP ${status})` : ''}.`, { status });
   }
 }
 
@@ -990,8 +1015,12 @@ export function validateByosaCredentials(clientIdRaw, clientSecretRaw) {
 }
 
 async function resolveByosaBase(deps = {}) {
+  if (deps.backendUrl !== undefined && String(deps.backendUrl || '').trim()) {
+    const passed = normalizeBackendUrl(deps.backendUrl);
+    if (passed) return passed;
+  }
   const stored = await (deps.store || store).get('spotify:backendUrl');
-  const raw = deps.backendUrl ?? stored?.['spotify:backendUrl'] ?? '';
+  const raw = stored?.['spotify:backendUrl'] ?? '';
   const origin = normalizeBackendUrl(raw);
   if (!origin) {
     throw new SpotifyError('not_configured', 'Save your SmartTabs HTTPS backend URL first.');
@@ -1000,12 +1029,17 @@ async function resolveByosaBase(deps = {}) {
 }
 
 async function fetchByosaChallenge(apiBase, installId, purpose, httpMethod, requestPath, fetchFn) {
-  const res = await fetchFn(`${apiBase}/api/v1/spotify/app-config/challenge`, {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ install_id: installId, purpose, http_method: httpMethod, request_path: requestPath, query_string: '' }),
-    cache: 'no-store',
-  });
+  let res;
+  try {
+    res = await fetchFn(`${apiBase}/api/v1/spotify/app-config/challenge`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ install_id: installId, purpose, http_method: httpMethod, request_path: requestPath, query_string: '' }),
+      cache: 'no-store',
+    });
+  } catch {
+    throw new SpotifyError('backend_unavailable', `Network/CORS error reaching ${apiBase}. Check host permission and backend availability.`);
+  }
   const json = await res.json().catch(() => null);
   if (!res.ok || !json?.success || !json?.data) {
     throw mapBackendError(res.status, json?.error, res.headers?.get?.('retry-after'));
@@ -1035,7 +1069,7 @@ async function signedByosaRequest(path, { method = 'GET', purpose, body = '' } =
   try {
     res = await fetchFn(`${apiBase}${path}`, { method, headers, body: body || undefined, cache: 'no-store' });
   } catch {
-    throw new SpotifyError('backend_unavailable', 'Could not reach the SmartTabs backend service.');
+    throw new SpotifyError('backend_unavailable', `Network/CORS error reaching ${apiBase}. Check host permission and backend availability.`);
   }
   const json = await res.json().catch(() => null);
   if (!res.ok || !json?.success) {
@@ -1101,7 +1135,7 @@ export async function saveSpotifyAppConfig({ clientId, clientSecret }, deps = {}
       cache: 'no-store',
     });
   } catch {
-    throw new SpotifyError('backend_unavailable', 'Could not reach the SmartTabs backend service.');
+    throw new SpotifyError('backend_unavailable', `Network/CORS error reaching ${apiBase}. Grant host permission and verify the backend URL.`);
   }
   if (res.status === 401) {
     return signedByosaRequest('/api/v1/spotify/app-config', { method: 'PUT', purpose: 'app_config_write', body: rawBody }, deps);

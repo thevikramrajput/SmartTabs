@@ -440,6 +440,17 @@ export function buildSettings(container, sections, ctx) {
   refreshAll();
   watchHints(pane);
   try { new ResizeObserver(() => requestAnimationFrame(syncNavPill)).observe(nav); } catch { /* ignore */ }
+  nav.addEventListener('scroll', () => syncNavPill(), { passive: true });
+  sidebar.addEventListener('scroll', () => syncNavPill(), { passive: true });
+  const dlgEl = container.closest('dialog.settings');
+  if (dlgEl) {
+    try {
+      new MutationObserver(() => requestAnimationFrame(syncNavPill)).observe(dlgEl, {
+        attributes: true,
+        attributeFilter: ['open', 'class'],
+      });
+    } catch { /* ignore */ }
+  }
   return { refresh: refreshAll, select: selectSection };
 }
 
