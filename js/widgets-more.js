@@ -160,6 +160,31 @@ async function clearGhCache(user) {
   try { await store.remove([ghKey(lower), 'ghcache:meta:' + lower]); } catch { /* ignore */ }
 }
 
+async function ensureGitHubHostPermission(request = false) {
+  const perms = globalThis.chrome?.permissions;
+  if (!perms?.contains) return true;
+  const req = { origins: ['https://github.com/*', 'https://api.github.com/*'] };
+  try {
+    if (await perms.contains(req)) return true;
+    if (request && perms.request) return Boolean(await perms.request(req));
+    return false;
+  } catch {
+    return false;
+  }
+}
+
+function requestGitHubHostPermissionNow() {
+  const perms = globalThis.chrome?.permissions;
+  if (!perms?.request) return Promise.resolve(true);
+  try {
+    return Promise.resolve(perms.request({ origins: ['https://github.com/*', 'https://api.github.com/*'] }))
+      .then((ok) => Boolean(ok))
+      .catch(() => false);
+  } catch {
+    return Promise.resolve(false);
+  }
+}
+
 async function loadContrib(user, force = false) {
   const safeUser = isValidGhUsername(user);
   if (!safeUser) throw new Error('Invalid GitHub username.');
@@ -174,6 +199,10 @@ async function loadContrib(user, force = false) {
       if (hit && Date.now() - hit.at < GH_TTL && Array.isArray(hit.days) && hit.days.length) return hit;
     } catch { /* no cache */ }
   }
+  const hasPerm = await ensureGitHubHostPermission(false);
+  if (!hasPerm) {
+    throw new Error('GitHub access is disabled. Reload SmartTabs in chrome://extensions or allow https://github.com in Site access.');
+  }
   let r;
   try {
     r = await fetchWithTimeout(
@@ -181,7 +210,7 @@ async function loadContrib(user, force = false) {
       { headers: { Accept: 'text/html,application/xhtml+xml' } }
     );
   } catch {
-    throw new Error('Could not reach GitHub. Check your network connection.');
+    throw new Error('Could not reach GitHub. Reload SmartTabs in chrome://extensions and check your connection.');
   }
   if (r.status === 404) throw new Error(`No GitHub user "${safeUser}" found (404).`);
   if (r.status === 429) throw new Error('GitHub rate limit reached. Try again later.');
@@ -1212,20 +1241,31 @@ export const extraWidgets = {
         const input = box.querySelector('input'), hint = box.querySelector('.wcn-hint'), go = box.querySelector('.wcn-go');
         input.value = d.user || '';
         setTimeout(() => input.focus(), 50);
-        const submit = async () => {
+        const submit = () => {
+          // Synchronous MV3 permission request fallback if user revoked github.com Site access
+          const permP = requestGitHubHostPermissionNow();
           const name = isValidGhUsername(input.value);
           if (!name) { hint.textContent = 'That doesn’t look like a GitHub username.'; hint.classList.add('err'); return; }
           go.disabled = true; go.textContent = 'Checking…';
-          try { await loadContrib(name, true); } catch (e) {
-            go.disabled = false; go.textContent = 'Show';
-            hint.textContent = e.message; hint.classList.add('err');
-            return;
-          }
-          if (d.user && d.user.toLowerCase() !== name.toLowerCase()) {
-            await clearGhCache(d.user);
-          }
-          d.user = name;
-          done();
+          return (async () => {
+            const granted = await permP;
+            if (!granted) {
+              go.disabled = false; go.textContent = 'Show';
+              hint.textContent = 'Allow access to github.com in Chrome extension Site access, then retry.';
+              hint.classList.add('err');
+              return;
+            }
+            try { await loadContrib(name, true); } catch (e) {
+              go.disabled = false; go.textContent = 'Show';
+              hint.textContent = e.message; hint.classList.add('err');
+              return;
+            }
+            if (d.user && d.user.toLowerCase() !== name.toLowerCase()) {
+              await clearGhCache(d.user);
+            }
+            d.user = name;
+            done();
+          })();
         };
         go.addEventListener('click', submit);
         input.addEventListener('keydown', (e) => { if (e.key === 'Enter') submit(); });
