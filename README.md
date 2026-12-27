@@ -5,6 +5,10 @@
 <p align="center"><b>A minimal, privacy-first, developer-focused Chrome new-tab workspace with an optional native Side Panel AI assistant.</b></p>
 
 <p align="center">
+  <a href="https://github.com/thevikramrajput/SmartTabs/archive/refs/heads/main.zip"><img src="https://img.shields.io/badge/Download-SmartTabs%20ZIP%20(v1.0.1)-6366f1?style=for-the-badge&logo=googlechrome&logoColor=white" alt="Download SmartTabs ZIP"></a>
+</p>
+
+<p align="center">
   <img src="https://img.shields.io/badge/Chrome-Manifest%20V3-4285F4?logo=googlechrome&logoColor=white" alt="Chrome Manifest V3">
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-green" alt="MIT license"></a>
   <img src="https://img.shields.io/badge/version-1.0.1-6366f1" alt="Version 1.0.1">
@@ -23,9 +27,9 @@ See [`docs/INSTALLATION.md`](docs/INSTALLATION.md), [`docs/PRIVACY.md`](docs/PRI
 
 ## Install in Chrome (Load unpacked)
 
-1. Extract the SmartTabs ZIP to a permanent folder (or clone this repository directly).
+1. **[Download SmartTabs ZIP (v1.0.1)](https://github.com/thevikramrajput/SmartTabs/archive/refs/heads/main.zip)** and extract it to a permanent folder.
 2. Open `chrome://extensions` and turn on **Developer mode** (top right).
-3. Click **Load unpacked** and select the folder that has **`manifest.json` directly inside it** (next to `assets`, `js`, and `vendor`).
+3. Click **Load unpacked** and select the extracted folder (`SmartTabs-main`) that has **`manifest.json` directly inside it** (next to `assets`, `js`, and `vendor`).
 4. Open a new tab and choose **Keep it** if Chrome asks.
 
 There is no build step — edit a file, click **↻ Reload** on the extension card, and open a new tab.
