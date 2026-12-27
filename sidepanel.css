@@ -533,7 +533,7 @@ html, body {
   word-break: break-word;
 }
 
-.sp-modal-wide { max-width: 340px; }
+.sp-modal-wide { max-width: 390px; }
 
 .sp-picker-error {
   margin: 0 0 10px;
@@ -611,7 +611,8 @@ html, body {
   border: 1px solid rgba(245, 158, 11, 0.5);
   color: var(--sp-warn);
 }
-.sp-approval-badge.is-delete {
+.sp-approval-badge.is-delete,
+.sp-approval-badge.is-high {
   background: var(--sp-err-bg);
   border: 1px solid rgba(239, 68, 68, 0.65);
   color: var(--sp-err-text);
@@ -840,8 +841,62 @@ html, body {
 .sp-ctx-toggles {
   display: inline-flex;
   align-items: center;
+  flex-wrap: wrap;
   gap: 8px;
   flex: none;
+}
+
+.sp-trust-bar {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 5px 12px;
+  border-bottom: 1px solid var(--sp-border);
+  background: rgba(16, 185, 129, 0.08);
+  flex: none;
+}
+.sp-trust-bar[hidden] { display: none; }
+.sp-trust-list {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 5px;
+  flex: 1 1 auto;
+  min-width: 0;
+}
+.sp-trust-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 1px 7px;
+  border-radius: 999px;
+  border: 1px solid rgba(34, 197, 94, 0.45);
+  background: rgba(34, 197, 94, 0.14);
+  font-size: 10.5px;
+  color: var(--sp-ok);
+}
+.sp-trust-chip-rm {
+  border: 0;
+  background: transparent;
+  color: inherit;
+  cursor: pointer;
+  font-size: 12px;
+  line-height: 1;
+  padding: 0 2px;
+}
+.sp-approval-acts {
+  flex-wrap: wrap;
+  gap: 6px;
+}
+.sp-btn-trust {
+  border-color: rgba(34, 197, 94, 0.5);
+  background: rgba(34, 197, 94, 0.14);
+  color: var(--sp-ok);
+}
+.sp-btn-trust:hover:not(:disabled) {
+  background: rgba(34, 197, 94, 0.24);
+}
+.sp-auto-toggle:has(input:checked) {
+  color: var(--sp-ok);
 }
 
 .sp-model-select {

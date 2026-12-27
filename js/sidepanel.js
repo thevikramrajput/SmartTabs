@@ -17,7 +17,12 @@ import {
   toPublicProviderSummary,
   upsertAiProvider,
 } from './ai-service.js';
-import { createApprovalRegistry } from './ai/action-risk.js';
+import {
+  canAutoApproveAction,
+  canOfferSessionTrust,
+  createApprovalRegistry,
+  createSessionTrustStore,
+} from './ai/action-risk.js';
 import { registerBrowserActionTools, resolveInstantOpenCommand } from './ai/browser-actions.js';
 import { createElementRefStore, formatPerceptionForModel } from './ai/dom-perception.js';
 import { runAgentTask } from './ai/orchestrator.js';
@@ -55,9 +60,13 @@ const pickTabsBtn = $('pickTabsBtn');
 const inspectPageBtn = $('inspectPageBtn');
 const toolsToggle = $('toolsToggle');
 const agentModeToggle = $('agentModeToggle');
+const autoApproveToggle = $('autoApproveToggle');
 const sharedTabsBar = $('sharedTabsBar');
 const sharedTabsList = $('sharedTabsList');
 const clearTabsBtn = $('clearTabsBtn');
+const sessionTrustBar = $('sessionTrustBar');
+const sessionTrustList = $('sessionTrustList');
+const revokeAllTrustBtn = $('revokeAllTrustBtn');
 const pageInspectPanel = $('pageInspectPanel');
 const inspectTitle = $('inspectTitle');
 const inspectStatus = $('inspectStatus');
@@ -98,6 +107,7 @@ const toolApprovalToolName = $('toolApprovalToolName');
 const toolApprovalPreview = $('toolApprovalPreview');
 const toolApprovalArgs = $('toolApprovalArgs');
 const toolApprovalDeny = $('toolApprovalDeny');
+const toolApprovalAllowSession = $('toolApprovalAllowSession');
 const toolApprovalApprove = $('toolApprovalApprove');
 const navResumeModal = $('navResumeModal');
 const navResumeText = $('navResumeText');
@@ -109,6 +119,7 @@ const chatCtrl = createStreamingChatController();
 const toolRegistry = createWidgetToolRegistry();
 const refStore = createElementRefStore();
 const approvalStore = createApprovalRegistry();
+const sessionTrustedOrigins = createSessionTrustStore(); // Strictly in-memory only (cleared on panel close / revoke)
 const auditTrail = []; // Non-sensitive action audit entries (session memory only)
 
 let providers = [];
@@ -604,7 +615,37 @@ function appendPreviewRow(parent, k, v) {
   parent.append(row);
 }
 
-function resolvePendingApproval(approved) {
+function renderSessionTrustBar() {
+  if (!sessionTrustBar || !sessionTrustList) return;
+  const origins = sessionTrustedOrigins.list();
+  sessionTrustList.replaceChildren();
+  if (!origins.length) {
+    sessionTrustBar.hidden = true;
+    return;
+  }
+  sessionTrustBar.hidden = false;
+  for (const origin of origins) {
+    const host = (() => { try { return new URL(origin).hostname; } catch { return origin; } })();
+    const chip = document.createElement('span');
+    chip.className = 'sp-trust-chip';
+    chip.title = `Session trust active for ${origin} (cleared when Side Panel closes)`;
+    const txt = document.createElement('span');
+    txt.textContent = `Trusted: ${host}`;
+    const rm = document.createElement('button');
+    rm.type = 'button';
+    rm.className = 'sp-trust-chip-rm';
+    rm.textContent = '×';
+    rm.setAttribute('aria-label', `Revoke session trust for ${host}`);
+    rm.addEventListener('click', () => {
+      sessionTrustedOrigins.delete(origin);
+      renderSessionTrustBar();
+    });
+    chip.append(txt, rm);
+    sessionTrustList.append(chip);
+  }
+}
+
+function resolvePendingApproval(approved, { trustOriginForSession = false } = {}) {
   toolApprovalModal.hidden = true;
   const ctx = pendingApprovalContext;
   pendingApprovalContext = null;
@@ -612,6 +653,10 @@ function resolvePendingApproval(approved) {
     const fn = pendingApprovalResolve;
     pendingApprovalResolve = null;
     if (approved) {
+      if (trustOriginForSession && ctx?.origin) {
+        sessionTrustedOrigins.add(ctx.origin);
+        renderSessionTrustBar();
+      }
       const approvalToken = ctx ? approvalStore.issue(ctx) : '';
       fn({ approved: true, approvalToken });
     } else {
@@ -620,11 +665,29 @@ function resolvePendingApproval(approved) {
   }
 }
 
-function requestToolApproval({ name, mode, riskCategory, summary, args, preview, approvalContext }) {
+function requestToolApproval(req) {
+  const { name, mode, riskCategory, summary, args, preview, approvalContext } = req;
+  if (canAutoApproveAction(req, {
+    sessionTrustedOrigins,
+    autoSafeMode: Boolean(autoApproveToggle?.checked),
+    agentMode: Boolean(agentModeToggle?.checked),
+  })) {
+    const approvalToken = approvalContext ? approvalStore.issue(approvalContext) : '';
+    auditTrail.push({
+      ts: Date.now(),
+      tool: name,
+      origin: approvalContext?.origin || preview?.origin || '',
+      riskCategory: riskCategory || '',
+      status: 'auto_approved',
+    });
+    if (auditTrail.length > 50) auditTrail.shift();
+    return Promise.resolve({ approved: true, approvalToken });
+  }
+
   resolvePendingApproval(false);
   const isDelete = mode === 'delete';
   const effRisk = riskCategory || (isDelete ? 'DELETE' : 'MODERATE');
-  const riskClass = effRisk === 'LOW' ? 'is-low' : isDelete ? 'is-delete' : 'is-moderate';
+  const riskClass = effRisk === 'LOW' ? 'is-low' : isDelete ? 'is-delete' : effRisk === 'HIGH' ? 'is-high' : 'is-moderate';
   toolApprovalTitle.textContent = isDelete
     ? 'Confirm permanent deletion?'
     : preview ? `Approve: ${preview.actionType}?` : 'Approve action?';
@@ -649,6 +712,16 @@ function requestToolApproval({ name, mode, riskCategory, summary, args, preview,
     if (preview.effect) appendPreviewRow(toolApprovalPreview, 'Effect', preview.effect);
   } else {
     toolApprovalPreview.hidden = true;
+  }
+
+  if (toolApprovalAllowSession) {
+    const offerTrust = canOfferSessionTrust(req);
+    toolApprovalAllowSession.hidden = !offerTrust;
+    if (offerTrust) {
+      const origin = String(approvalContext?.origin || preview?.origin || '');
+      const host = (() => { try { return new URL(origin).hostname; } catch { return origin; } })();
+      toolApprovalAllowSession.textContent = `Allow on ${host} (session)`;
+    }
   }
 
   toolApprovalArgs.textContent = formatPreviewJson(args || {});
@@ -1295,7 +1368,12 @@ tabPickerCancel.addEventListener('click', () => {
 tabPickerApply.addEventListener('click', applyTabPickerSelection);
 
 toolApprovalDeny.addEventListener('click', () => resolvePendingApproval(false));
+toolApprovalAllowSession?.addEventListener('click', () => resolvePendingApproval(true, { trustOriginForSession: true }));
 toolApprovalApprove.addEventListener('click', () => resolvePendingApproval(true));
+revokeAllTrustBtn?.addEventListener('click', () => {
+  sessionTrustedOrigins.clear();
+  renderSessionTrustBar();
+});
 
 sendBtn.addEventListener('click', handleSend);
 agentModeToggle.addEventListener('change', () => {
@@ -1396,6 +1474,7 @@ attachRubberBand(messagesEl);
 attachSpotlight(quickChips, '.sp-chip');
 refreshDockAppsCache();
 renderSharedTabs();
+renderSessionTrustBar();
 refreshTabPermissionStates();
 refreshProviders();
 loadAiThreads().then((t) => { threads = t; renderThreadsList(); }).catch(() => {});

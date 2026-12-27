@@ -25,6 +25,18 @@ const SENSITIVE_FIELD_RE = /\b(password|passwd|passcode|pwd|otp|one[-_ ]?time[-_
 
 const PROHIBITED_TEXT_RE = /\b(place\s+order|buy\s+now|purchase|checkout|check\s+out|complete\s+payment|pay\s+now|confirm\s+payment|make\s+payment|transfer\s+funds|wire\s+transfer|send\s+money|donate\s+now|subscribe\s+now|delete\s+account|close\s+account|deactivate\s+account|permanently\s+delete|remove\s+account|delete\s+file|delete\s+record|send\s+(email|message|dm|reply|sms|text)|post\s+(comment|reply|now|message|update)|publish\s+now|submit\s+(order|form|payment|application|review|comment)|upload\s+file|download\s+file|install\s+(now|extension|software|app)|accept\s+(terms|agreement|contract|policy)|i\s+agree\s+to\s+the\s+terms|sign\s+(contract|agreement|document)|verify\s+(you\s+are\s+human|humanity)|captcha|recaptcha|hcaptcha|turnstile|authorize\s+app|grant\s+access)\b/i;
 
+const HIGH_RISK_TEXT_RE = /\b(submit|delete|remove|send|post|publish|buy|pay|checkout|check\s+out|purchase|confirm|agree|unsubscribe|revoke|disconnect|log\s*out|sign\s*out|erase|destroy|transfer)\b/i;
+
+const BENIGN_CONTROL_RE = /\b(play|pause|mute|unmute|fullscreen|full\s+screen|theater|theatre|captions|subtitles|next|previous|prev|replay|skip|volume|seek|settings|search|filter|sort|expand|collapse|show\s+more|show\s+less|close|dismiss|menu|back|home|tab)\b/i;
+
+const SAFE_SESSION_BROWSER_TOOLS = new Set([
+  'page_click',
+  'page_type_text',
+  'page_select_option',
+  'page_scroll',
+  'page_fill_form',
+]);
+
 const BLOCKED_HREF_SCHEME_RE = /^(javascript|data|vbscript|blob|file|chrome|chrome-extension|edge|about|devtools|view-source|mailto|tel|sms):/i;
 const BLOCKED_HOST_RE = /(^|\.)spotify\.com$/i;
 
@@ -164,6 +176,14 @@ export function classifyElementRisk(meta = {}, { currentOrigin = '' } = {}) {
   }
 
   if (tag === 'button' || meta.role === 'button' || meta.role === 'link') {
+    if (HIGH_RISK_TEXT_RE.test(textBag)) {
+      reasons.push('high_risk_consequential_action');
+      return { category: RISK_CATEGORIES.HIGH, allowed: true, requiresApproval: true, reasons };
+    }
+    if (BENIGN_CONTROL_RE.test(textBag)) {
+      reasons.push('benign_ui_control');
+      return { category: RISK_CATEGORIES.LOW, allowed: true, requiresApproval: true, reasons };
+    }
     reasons.push('interactive_button_click');
     return { category: RISK_CATEGORIES.MODERATE, allowed: true, requiresApproval: true, reasons };
   }
@@ -331,4 +351,78 @@ export function createApprovalRegistry({ ttlMs = APPROVAL_TTL_MS, now = () => Da
       return entries.size;
     },
   };
+}
+
+function isSafeTrustableOrigin(origin) {
+  if (typeof origin !== 'string' || !origin.trim()) return false;
+  try {
+    const u = new URL(origin);
+    if (u.protocol !== 'https:' && u.protocol !== 'http:') return false;
+    if (BLOCKED_HOST_RE.test(u.hostname)) return false;
+    return u.origin === origin;
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * In-memory-only session site-trust store (never persisted to storage or backups).
+ */
+export function createSessionTrustStore() {
+  const origins = new Set();
+  return {
+    add(origin) {
+      if (!isSafeTrustableOrigin(origin)) return false;
+      origins.add(origin);
+      return true;
+    },
+    has(origin) {
+      return typeof origin === 'string' && origins.has(origin);
+    },
+    delete(origin) {
+      return origins.delete(origin);
+    },
+    clear() {
+      origins.clear();
+    },
+    list() {
+      return [...origins];
+    },
+    get size() {
+      return origins.size;
+    },
+  };
+}
+
+/**
+ * Whether an approval request may display the "Allow on <host> (session)" button.
+ * Strictly limited to non-destructive LOW / routine MODERATE browser actions on safe origins.
+ */
+export function canOfferSessionTrust(req = {}) {
+  if (!req || typeof req !== 'object') return false;
+  const name = String(req.name || '');
+  const mode = String(req.mode || '');
+  const risk = String(req.riskCategory || '').toUpperCase();
+  if (!SAFE_SESSION_BROWSER_TOOLS.has(name)) return false;
+  if (mode === 'delete') return false;
+  if (risk !== RISK_CATEGORIES.LOW && risk !== RISK_CATEGORIES.MODERATE) return false;
+  if (req.preview?.element?.isSubmitControl) return false;
+  const origin = String(req.approvalContext?.origin || req.preview?.origin || '').trim();
+  return isSafeTrustableOrigin(origin);
+}
+
+/**
+ * Whether an approval request can auto-approve without showing a blocking modal.
+ * NEVER auto-approves DELETE, HIGH, PROHIBITED, form submissions, or widget destructive tools.
+ */
+export function canAutoApproveAction(req = {}, { sessionTrustedOrigins = null, autoSafeMode = false, agentMode = false } = {}) {
+  if (!canOfferSessionTrust(req)) return false;
+  const risk = String(req.riskCategory || '').toUpperCase();
+  const origin = String(req.approvalContext?.origin || req.preview?.origin || '').trim();
+  if (sessionTrustedOrigins && typeof sessionTrustedOrigins.has === 'function' && sessionTrustedOrigins.has(origin)) {
+    return true;
+  }
+  if (autoSafeMode) return true;
+  if (agentMode && risk === RISK_CATEGORIES.LOW) return true;
+  return false;
 }

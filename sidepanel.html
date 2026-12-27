@@ -54,12 +54,21 @@
           <input type="checkbox" id="agentModeToggle">
           <span>Agent</span>
         </label>
+        <label class="sp-tool-toggle sp-auto-toggle" title="Auto-approve safe clicks, typing, and scrolling on attached tabs; destructive/sensitive actions still ask">
+          <input type="checkbox" id="autoApproveToggle">
+          <span>Auto</span>
+        </label>
       </div>
     </div>
 
     <div class="sp-tabs-bar" id="sharedTabsBar" hidden aria-label="Shared browser tabs">
       <div class="sp-tabs-list" id="sharedTabsList"></div>
       <button type="button" class="sp-link-btn" id="clearTabsBtn">Clear all</button>
+    </div>
+
+    <div class="sp-trust-bar" id="sessionTrustBar" hidden aria-label="Session-trusted sites">
+      <div class="sp-trust-list" id="sessionTrustList"></div>
+      <button type="button" class="sp-link-btn" id="revokeAllTrustBtn">Revoke trust</button>
     </div>
 
     <section class="sp-inspect-panel" id="pageInspectPanel" hidden aria-label="Page inspection summary">
@@ -153,9 +162,10 @@
       <div class="sp-approval-meta" id="toolApprovalToolName"></div>
       <div class="sp-approval-preview" id="toolApprovalPreview" hidden></div>
       <pre class="sp-approval-args" id="toolApprovalArgs"></pre>
-      <div class="sp-confirm-acts">
+      <div class="sp-confirm-acts sp-approval-acts">
         <button type="button" class="sp-btn" id="toolApprovalDeny">Deny</button>
-        <button type="button" class="sp-btn sp-btn-primary" id="toolApprovalApprove">Approve</button>
+        <button type="button" class="sp-btn sp-btn-trust" id="toolApprovalAllowSession" hidden>Allow on host (session)</button>
+        <button type="button" class="sp-btn sp-btn-primary" id="toolApprovalApprove">Approve once</button>
       </div>
     </div>
   </div>
