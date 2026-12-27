@@ -9,6 +9,7 @@
 // - Zero console.* logging of prompts, page content, URLs, or API keys.
 import { parseStructuredToolCall, buildToolSystemPrompt, isBrowserRefusalText } from './tool-loop.js';
 import { AGENT_AI_TIMEOUT_MS, buildModelAttemptOrder, isFailoverEligibleError } from './provider-utils.js';
+import { isEligibleTabUrl } from './tab-context.js';
 
 export const MAX_PLAN_STEPS = 6;
 export const MAX_AGENT_TOOL_CALLS = 10;
@@ -85,6 +86,8 @@ export async function runAgentTask({
   maxToolCalls = MAX_AGENT_TOOL_CALLS,
   requestApproval = async () => ({ approved: false, approvalToken: '' }),
   confirmNavigationResume = async () => false,
+  hasOriginPermission = null,
+  onNavigationAutoResume = null,
   onEvent = () => {},
   signal,
   context = {},
@@ -293,25 +296,77 @@ export async function runAgentTask({
         };
       }
 
-      // Navigation-aware checkpoint: if an approved click navigated to a new URL, pause for confirmation!
+      // Navigation-aware checkpoint:
+      // - Blocked/ineligible hosts (e.g. Spotify, chrome://, file://) fail closed immediately.
+      // - Same-origin or already-permitted navigations clear stale refs and auto-resume.
+      // - Unpermitted cross-origin navigations pause safely for user confirmation.
       if (outcome.ok && call.name === 'page_click' && outcome.data?.navigated) {
-        markStep(activeStepIdx, 'done');
-        state = ORCHESTRATOR_STATES.AWAITING_NAVIGATION_RESUME;
-        emit('navigation_paused', { urlAfter: outcome.data.urlAfter || '' });
-        const resume = Boolean(await confirmNavigationResume({ urlAfter: outcome.data.urlAfter || '' }));
-        checkAbort();
-        if (!resume) {
+        const urlAfter = String(outcome.data.urlAfter || '');
+        const originAfter = String(outcome.data.originAfter || (() => { try { return new URL(urlAfter).origin; } catch { return ''; } })());
+        const originBefore = String(outcome.data.originBefore || context?.origin || '');
+        const navTabId = typeof outcome.data.tabId === 'number' ? outcome.data.tabId : call.arguments?.tabId;
+
+        if (!urlAfter || !isEligibleTabUrl(urlAfter)) {
+          markStep(activeStepIdx, 'failed');
           state = ORCHESTRATOR_STATES.STOPPED;
-          emit('task_finished', { reason: 'NAVIGATION_PAUSED_BY_USER' });
+          emit('step_completed', { stepId: plan[activeStepIdx]?.id, tool: call.name, outcome });
+          emit('task_finished', { reason: 'INELIGIBLE_TAB' });
           return {
-            text: 'Paused after page navigation. Re-inspect the new page when ready to continue.',
+            text: 'Navigation moved to a blocked or ineligible URL. Stopped safely.',
             state,
             plan,
             toolLog,
-            pausedOnNavigation: true,
+            stoppedOnError: 'INELIGIBLE_TAB',
           };
         }
-        state = ORCHESTRATOR_STATES.EXECUTING;
+
+        const sameOrigin = Boolean(outcome.data.sameOrigin === true || (originBefore && originAfter && originAfter === originBefore));
+        let hasPerm = sameOrigin;
+        if (!sameOrigin && originAfter && typeof hasOriginPermission === 'function') {
+          try { hasPerm = Boolean(await hasOriginPermission(originAfter)); } catch { hasPerm = false; }
+        }
+
+        if (sameOrigin || hasPerm) {
+          if (typeof onNavigationAutoResume === 'function') {
+            await onNavigationAutoResume({ tabId: navTabId, urlAfter, originAfter, sameOrigin });
+            checkAbort();
+          }
+          const shortDest = (() => {
+            try {
+              const u = new URL(urlAfter);
+              return `${u.hostname}${u.pathname}`.slice(0, 64);
+            } catch {
+              return urlAfter.slice(0, 64);
+            }
+          })();
+          state = ORCHESTRATOR_STATES.EXECUTING;
+          emit('navigation_resumed', {
+            tabId: navTabId,
+            urlAfter,
+            originAfter,
+            sameOrigin,
+            message: `Navigated to ${shortDest} — cleared old refs & continuing`,
+          });
+        } else {
+          markStep(activeStepIdx, 'done');
+          state = ORCHESTRATOR_STATES.AWAITING_NAVIGATION_RESUME;
+          const navInfo = { tabId: navTabId, urlAfter, originAfter, needsPermission: true };
+          emit('navigation_paused', navInfo);
+          const resume = Boolean(await confirmNavigationResume(navInfo));
+          checkAbort();
+          if (!resume) {
+            state = ORCHESTRATOR_STATES.STOPPED;
+            emit('task_finished', { reason: 'NAVIGATION_PAUSED_BY_USER' });
+            return {
+              text: 'Paused after cross-origin navigation. Grant access or re-inspect the new page when ready to continue.',
+              state,
+              plan,
+              toolLog,
+              pausedOnNavigation: true,
+            };
+          }
+          state = ORCHESTRATOR_STATES.EXECUTING;
+        }
       }
 
       markStep(activeStepIdx, outcome.ok ? 'done' : 'failed');

@@ -729,11 +729,25 @@ export function registerBrowserActionTools({
         audit({ tool: 'page_click', tabId: tabCheck.tab.id, origin: tabCheck.tab.origin, ref: el.ref, riskCategory: risk.category, status: 'error', errorCode: res?.code || 'EXECUTION_ERROR' });
         throw Object.assign(new Error(res?.message || 'Click failed.'), { code: res?.code || 'EXECUTION_ERROR' });
       }
+      const urlAfterRaw = res.urlAfter || tabCheck.tab.url;
+      let originAfter = tabCheck.tab.origin;
+      try { originAfter = new URL(urlAfterRaw).origin; } catch { originAfter = ''; }
       if (res.urlAfter && res.urlAfter !== tabCheck.tab.url) {
         refStore.invalidateOnNavigation(tabCheck.tab.id, res.urlAfter);
       }
       audit({ tool: 'page_click', tabId: tabCheck.tab.id, origin: tabCheck.tab.origin, ref: el.ref, riskCategory: risk.category, status: 'done' });
-      return { ok: true, action: 'click', ref: el.ref, riskCategory: risk.category, navigated: Boolean(res.urlAfter && res.urlAfter !== tabCheck.tab.url), urlAfter: sanitizeUrlForPerception(res.urlAfter || tabCheck.tab.url) };
+      return {
+        ok: true,
+        action: 'click',
+        ref: el.ref,
+        tabId: tabCheck.tab.id,
+        originBefore: tabCheck.tab.origin,
+        originAfter,
+        sameOrigin: Boolean(originAfter && originAfter === tabCheck.tab.origin),
+        riskCategory: risk.category,
+        navigated: Boolean(res.urlAfter && res.urlAfter !== tabCheck.tab.url),
+        urlAfter: sanitizeUrlForPerception(urlAfterRaw),
+      };
     },
   });
 

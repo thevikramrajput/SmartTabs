@@ -23,7 +23,7 @@ import {
   createApprovalRegistry,
   createSessionTrustStore,
 } from './ai/action-risk.js';
-import { registerBrowserActionTools, resolveInstantOpenCommand } from './ai/browser-actions.js';
+import { registerBrowserActionTools, resolveInstantOpenCommand, waitForTabLoad } from './ai/browser-actions.js';
 import { createElementRefStore, formatPerceptionForModel } from './ai/dom-perception.js';
 import { runAgentTask } from './ai/orchestrator.js';
 import { createProviderAdapter } from './ai/provider-registry.js';
@@ -137,6 +137,7 @@ let activeToolAbort = null;
 let pendingApprovalResolve = null;
 let pendingApprovalContext = null;
 let pendingNavResumeResolve = null;
+let pendingNavResumeContext = null;
 
 function getAttachedTab(requestedTabId) {
   if (!selectedTabs.length) return null;
@@ -439,19 +440,50 @@ async function persistActiveThread() {
   if (!threadsPanel.hidden) renderThreadsList();
 }
 
-function resolveNavResume(resume) {
+function resolveNavResume(resume, { permPromise = null } = {}) {
   navResumeModal.hidden = true;
+  const ctx = pendingNavResumeContext;
+  pendingNavResumeContext = null;
   if (pendingNavResumeResolve) {
     const fn = pendingNavResumeResolve;
     pendingNavResumeResolve = null;
-    fn(Boolean(resume));
+    if (!resume) {
+      fn(false);
+      return;
+    }
+    if (permPromise) {
+      permPromise
+        .then((granted) => {
+          if (!granted) {
+            showError(`Host permission not granted for ${ctx?.originAfter || 'the new origin'}.`);
+            fn(false);
+            return;
+          }
+          if (typeof ctx?.tabId === 'number') {
+            const tab = selectedTabs.find((t) => t.id === ctx.tabId);
+            if (tab) {
+              tab.origin = ctx.originAfter || tab.origin;
+              tab.permissionGranted = true;
+              tab.permissionPending = false;
+              renderSharedTabs();
+            }
+          }
+          fn(true);
+        })
+        .catch(() => fn(false));
+      return;
+    }
+    fn(true);
   }
 }
 
-function askNavigationResume({ urlAfter }) {
+function askNavigationResume({ urlAfter, originAfter, tabId, needsPermission }) {
   resolveNavResume(false);
-  navResumeText.textContent = `The previous action navigated to ${urlAfter || 'a new page'}. Old element references were cleared. Continue?`;
+  navResumeText.textContent = needsPermission && originAfter
+    ? `The previous action navigated to ${urlAfter || originAfter} (a new origin without access yet). Old element references were cleared. Grant access and continue?`
+    : `The previous action navigated to ${urlAfter || 'a new page'}. Old element references were cleared. Continue?`;
   navResumeModal.hidden = false;
+  pendingNavResumeContext = { urlAfter, originAfter, tabId, needsPermission: Boolean(needsPermission) };
   navResumeStop.focus();
   return new Promise((resolve) => {
     pendingNavResumeResolve = resolve;
@@ -1164,7 +1196,18 @@ function handleSend() {
           systemPrompt: combinedSystem,
           model: prov.model,
           fallbackModels: prov.fallbackModels || [],
-          context: { hasAttachedTab: Boolean(activeTab) },
+          context: { hasAttachedTab: Boolean(activeTab), origin: activeTab?.origin || '' },
+          hasOriginPermission: (orig) => ensureTabOriginPermission(orig, { request: false }),
+          onNavigationAutoResume: async ({ tabId, urlAfter }) => {
+            if (typeof tabId === 'number') {
+              refStore.invalidateOnNavigation(tabId, urlAfter);
+              if (latestInspectionTabId === tabId) {
+                inspectionStatusLabel = 'STALE';
+                renderInspectionPanel();
+              }
+              await waitForTabLoad(tabId, { timeoutMs: 4000 });
+            }
+          },
           onFallback: ({ fromModel, toModel }) => {
             if (myConvId !== conversationId) return;
             pendingAssistant.model = toModel;
@@ -1177,12 +1220,14 @@ function handleSend() {
           onEvent: (evt) => {
             if (myConvId !== conversationId) return;
             renderPlanPanel(evt.state, evt.plan);
-            if (evt.type === 'step_completed' || evt.type === 'step_recovered' || evt.type === 'approval_required') {
+            if (evt.type === 'step_completed' || evt.type === 'step_recovered' || evt.type === 'approval_required' || evt.type === 'navigation_resumed') {
               const cardEvt = evt.type === 'approval_required'
                 ? { name: evt.name, status: 'awaiting_approval', summary: evt.summary, args: evt.args }
                 : evt.type === 'step_recovered'
                   ? { name: evt.tool, status: 'recovered', summary: evt.message }
-                  : { name: evt.tool, status: evt.outcome?.ok ? 'done' : 'error', summary: evt.outcome?.summary, outcome: evt.outcome };
+                  : evt.type === 'navigation_resumed'
+                    ? { name: 'navigation', status: 'done', summary: evt.message }
+                    : { name: evt.tool, status: evt.outcome?.ok ? 'done' : 'error', summary: evt.outcome?.summary, outcome: evt.outcome };
               const idx = messages.indexOf(pendingAssistant);
               const entry = { role: 'tool', event: cardEvt };
               if (idx >= 0) messages.splice(idx, 0, entry);
@@ -1525,7 +1570,14 @@ threadsCloseBtn.addEventListener('click', () => {
   threadsBtn.setAttribute('aria-expanded', 'false');
 });
 navResumeStop.addEventListener('click', () => resolveNavResume(false));
-navResumeContinue.addEventListener('click', () => resolveNavResume(true));
+navResumeContinue.addEventListener('click', () => {
+  // Synchronous MV3 user-gesture permission request BEFORE any await when crossing origins!
+  const ctx = pendingNavResumeContext;
+  const permPromise = ctx?.needsPermission && ctx?.originAfter
+    ? requestOriginPermissionNow(ctx.originAfter)
+    : null;
+  resolveNavResume(true, { permPromise });
+});
 
 quickChips?.addEventListener('click', (e) => {
   const btn = e.target.closest?.('.sp-chip');
